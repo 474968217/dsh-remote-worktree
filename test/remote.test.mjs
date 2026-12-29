@@ -725,14 +725,14 @@ test("remote output beyond the capture limit is never reported as a complete res
     async close() {}
   }
   const runner = createRemoteRunner(target, { Pool })
-  payload = `${'a'.repeat(4000 - OK_MARKER.length)}${OK_MARKER}`
+  payload = `${'a'.repeat(200000 - OK_MARKER.length)}${OK_MARKER}`
   const exact = await runner.run("printf 'exact'", signal)
   assert.equal(exact.ok, true)
-  assert.equal(exact.stdout.length, 4000)
-  payload = `${'a'.repeat(4001 - OK_MARKER.length)}${OK_MARKER}`
+  assert.equal(exact.stdout.length, 200000)
+  payload = `${'a'.repeat(200001 - OK_MARKER.length)}${OK_MARKER}`
   const oversized = await runner.run("printf 'oversized'", signal)
   assert.equal(oversized.ok, false)
-  assert.equal(oversized.stdout.length, 4000)
+  assert.equal(oversized.stdout.length, 200000)
 })
 
 test("an oversized worktree list fails closed before anything is created", async () => {
@@ -751,7 +751,7 @@ test("an oversized worktree list fails closed before anything is created", async
       const result = await fake.run(command)
       if (command.includes("worktree list --porcelain")) {
         const padding = Array.from(
-          { length: 150 },
+          { length: 5000 },
           (_, index) => `worktree /work/other-${index}\nbranch refs/heads/other-${index}\n`,
         ).join("")
         return { code: 0, stdout: `${padding}${result.stdout}`, stderr: "" }
@@ -834,6 +834,36 @@ test("an unrelated record of another Session does not block the creation", async
   assert.deepEqual(result, { worktreePath: WORKTREE, branch: BRANCH, created: true })
   assert.equal(runner.world.addCount, 1)
   assert.equal(runner.world.records.get(SHORT).created, recordOf())
+})
+
+test("a scan of many other Session records above the former cap still creates the worktree", async () => {
+  const records = {}
+  for (let index = 0; index < 40; index += 1) {
+    const session = `session-other-${index}`
+    const short = shortSessionId(session)
+    const { worktreePath, branch } = worktreeLocation(REPO, short)
+    const record = recordOf(session, REPO, worktreePath, branch)
+    records[short] = { claim: record, created: record }
+  }
+  const fake = createFakeRemote({ repo: REPO, records })
+  const scanLengths = []
+  const runner = {
+    async run(command) {
+      const result = await fake.run(command)
+      if (command.includes(RECORD_MARKERS.scanBegin)) scanLengths.push(result.stdout.length)
+      return result
+    },
+    close: () => fake.close(),
+  }
+  const result = await ensureRemoteWorktree(runner, REPO, SESSION, signal)
+  assert.deepEqual(result, { worktreePath: WORKTREE, branch: BRANCH, created: true })
+  assert.equal(fake.world.addCount, 1)
+  assert.equal(fake.world.records.get(SHORT).created, recordOf())
+  assert.ok(scanLengths.length > 0, "the scan ran")
+  for (const length of scanLengths) {
+    assert.ok(length > 4000, `the scan output (${length}) exceeds the former cap`)
+    assert.ok(length <= 200000, `the scan output (${length}) stays inside the current cap`)
+  }
 })
 
 test("an empty record of another Session is refused", async () => {

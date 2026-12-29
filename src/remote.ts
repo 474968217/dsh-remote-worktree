@@ -6,7 +6,8 @@
 import { SSH_ALIAS_PATTERN, parseSettingsPatch } from './config.js'
 import type { ExecutionRef } from './types.js'
 
-const MAX_OUTPUT = 4000
+/** The pool's output cap and this module's fail-closed capture check share one limit. */
+const MAX_OUTPUT = 200000
 export const OK_MARKER = '__RWT_OK__'
 export const BRANCH_MARKER = '__RWT_BRANCH__'
 export const PATH_MARKER = '__RWT_PATH__'
@@ -519,7 +520,7 @@ export function poolConfig(target: RemoteTarget): Record<string, unknown> {
     port: target.port,
     username: target.username,
     backend: 'openssh',
-    maxOutputChars: 200000,
+    maxOutputChars: MAX_OUTPUT,
   }
 }
 

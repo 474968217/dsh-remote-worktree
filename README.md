@@ -96,7 +96,7 @@ npm pack --dry-run  # 触发 prepack 构建并核对发布内容
 - **恢复不补写基线**：受限恢复只补发 `created.json`，不写也不补写 `base.json`；若恢复出的树缺少可核验基线，后续清理因 `WORKTREE_BASE_UNKNOWN` 保留工作树。
 - **独立 SSH 不接管会话**：SSH provider 只替换远端 Git / 工作树传输；目标会话建立与本地 mirror 仍依赖 `dsh-remote`。
 - **只读 Agent 工具不切换执行环境**：`remote_enter_worktree` / `remote_exit_worktree` 不会切换 cwd 或 host，也不创建或切换工作树；子 Agent 继承 cwd 后仍按自身会话身份独立验证。
-- **未真实验收**：T01–T12 仍均未完成真实 Host / GUI / 真实会话验收。`npm test` 现为 443 个 Mock / 合成 subprocess 单元用例（remote 147；其余 session 77 / host 23 / client 55 / cleanup 52 / config 34 / ssh 26 / execution 12 / tools 17）；项目外另有真实 Linux 脚本级远端复验（P1 阶段 3 个清理事务场景 40 项检查；P2 阶段构建 7 个场景 86 项检查：`baseBranch`、detached、子模块、干净删除、脏 / 未合并保留（旧构建语义）、损坏墓碑、复用），但 P2 阶段证据对应 P2 加固及清理 / 恢复语义对齐前的旧构建，当前构建（含 SSH 同机端点校验、投递绑定复核、恢复工作树、静态评审修复与清理 / 恢复语义对齐官方 worktree）尚未重跑脚本级复验，且恢复、SSH 同机校验（含归档 SSH 探测）、投递绑定复核、`remoteBound` 入口资格、只读 cleanup 列表路由与全局清理面板（含动作单飞、失败保留列表）目前只有 Mock 单元测试与静态检查。完整状态见 [docs/verification.md](docs/verification.md)。
+- **未真实验收**：T01–T12 仍均未完成真实 Host / GUI / 真实会话验收。`npm test` 现为 444 个 Mock / 合成 subprocess 单元用例（remote 148；其余 session 77 / host 23 / client 55 / cleanup 52 / config 34 / ssh 26 / execution 12 / tools 17）；项目外另有真实 Linux 脚本级远端复验（P1 阶段 3 个清理事务场景 40 项检查；P2 阶段构建 7 个场景 86 项检查：`baseBranch`、detached、子模块、干净删除、脏 / 未合并保留（旧构建语义）、损坏墓碑、复用），但 P2 阶段证据对应 P2 加固及清理 / 恢复语义对齐前的旧构建，当前构建（含 SSH 同机端点校验、投递绑定复核、恢复工作树、静态评审修复与清理 / 恢复语义对齐官方 worktree）尚未重跑脚本级复验，且恢复、SSH 同机校验（含归档 SSH 探测）、投递绑定复核、`remoteBound` 入口资格、只读 cleanup 列表路由与全局清理面板（含动作单飞、失败保留列表）目前只有 Mock 单元测试与静态检查。完整状态见 [docs/verification.md](docs/verification.md)。
 
 ## 仓库约定
 
