@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Remote worktrees",
+    "description": "Session-specific Git worktrees in remote workspaces, requested from the New Session page. The target Session runs in the remote worktree through the remote workspace tools."
+  }
+}

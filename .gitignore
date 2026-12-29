@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+*.log
+.env*
+.npmrc
+.ssh/
+*.pem
+*.key
+*.local
+.tmp*
