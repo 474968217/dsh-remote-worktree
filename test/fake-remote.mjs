@@ -120,6 +120,7 @@ export function createFakeRemote(options = {}) {
     unusable: new Set(options.unusable ?? []),
     occupied: new Set(options.occupied ?? []),
     branches: new Set(options.branches ?? []),
+    branchHeads: new Map(Object.entries(options.branchHeads ?? {})),
     records: new Map(
       Object.entries(options.records ?? {}).map(([key, value]) => [
         key,
@@ -138,15 +139,18 @@ export function createFakeRemote(options = {}) {
     headBranch: options.headBranch === undefined ? 'main' : options.headBranch,
     headCommit: options.headCommit ?? 'a'.repeat(40),
     baseBranches: new Set(options.baseBranches ?? [options.headBranch === undefined ? 'main' : options.headBranch]),
-    knownCommits: new Set(options.knownCommits ?? [options.headCommit ?? 'a'.repeat(40)]),
+    knownCommits: new Set([
+      ...(options.knownCommits ?? [options.headCommit ?? 'a'.repeat(40)]),
+      ...Object.values(options.branchHeads ?? {}),
+      ...Object.values(options.worktreeHead ?? {}),
+    ]),
     dirty: new Set(options.dirty ?? []),
     statusFailed: new Set(options.statusFailed ?? []),
     submodules: new Set(options.submodules ?? []),
+    modulesFailed: new Set(options.modulesFailed ?? []),
     gitLocked: new Set(options.gitLocked ?? []),
-    unmergedBranches: new Set(options.unmergedBranches ?? []),
     looseBranches: new Set(options.looseBranches ?? []),
     failCleanupRemove: options.failCleanupRemove ?? false,
-    failBranchDelete: options.failBranchDelete ?? false,
     failTombstone: options.failTombstone ?? false,
     failRestoreAdd: options.failRestoreAdd ?? false,
     failRestoreTombstone: options.failRestoreTombstone ?? false,
@@ -301,8 +305,13 @@ export function createFakeRemote(options = {}) {
           const treeCommon = world.treeCommon.get(path) ?? world.commonDir
           if (treeCommon !== root) return RECORD_MARKERS.restoreConflict
           if (world.gitLocked.has(path)) return RECORD_MARKERS.cleanupInUse
-          const head = world.worktreeHead.get(path) ?? basecommit
-          if (head !== basecommit) return RECORD_MARKERS.restoreUnverified
+          if (!world.branches.has(branch)) return RECORD_MARKERS.branchMissing
+          const branchRef = world.branchHeads.get(branch) ?? world.worktreeHead.get(path) ?? basecommit
+          const head = world.worktreeHead.get(path) ?? world.branchHeads.get(branch) ?? basecommit
+          if (head !== branchRef) return RECORD_MARKERS.restoreUnverified
+          if (world.looseBranches.has(branch) || !world.knownCommits.has(head)) {
+            return RECORD_MARKERS.baseUnknown
+          }
           if (world.statusFailed.has(path)) return RECORD_MARKERS.cleanupStatusFailed
           if (world.dirty.has(path)) return RECORD_MARKERS.cleanupDirty
           return null
@@ -312,10 +321,16 @@ export function createFakeRemote(options = {}) {
           const onbranch = world.worktrees.filter((entry) => entry.branch === branch).length
           const branchExisting = world.branches.has(branch)
           const pathExists = ours > 0 || world.occupied.has(path)
-          if (ours === 0 && onbranch === 0 && !branchExisting && !pathExists) {
-            if (world.failRestoreAdd) return ok(RECORD_MARKERS.restoreAddFailed)
-            world.worktrees.push({ path, branch })
-            world.branches.add(branch)
+          if (ours === 0 && onbranch === 0 && !pathExists) {
+            if (branchExisting) {
+              if (world.looseBranches.has(branch)) return ok(RECORD_MARKERS.baseUnknown)
+              if (world.failRestoreAdd) return ok(RECORD_MARKERS.restoreAddFailed)
+              world.worktrees.push({ path, branch })
+            } else {
+              if (world.failRestoreAdd) return ok(RECORD_MARKERS.restoreAddFailed)
+              world.worktrees.push({ path, branch })
+              world.branches.add(branch)
+            }
           }
           const problem = verifyTree()
           if (problem) return ok(problem)
@@ -385,7 +400,6 @@ export function createFakeRemote(options = {}) {
           if (!world.knownCommits.has(basecommit)) return RECORD_MARKERS.baseUnknown
           if (!world.branches.has(branch)) return RECORD_MARKERS.branchMissing
           if (world.looseBranches.has(branch)) return RECORD_MARKERS.baseUnknown
-          if (world.unmergedBranches.has(branch)) return RECORD_MARKERS.cleanupUnmerged
           return null
         }
         const writeTombstone = () => {
@@ -398,7 +412,7 @@ export function createFakeRemote(options = {}) {
         if (removed !== null) {
           if (record.removedUnreadable || damaged(removed)) return ok(RECORD_MARKERS.removedUnreadable)
           const tombstone = `${RECORD_MARKERS.removedFile}${removed}@${RECORD_MARKERS.removedEnd}`
-          if (ours === 0 && !branchExisting && !pathExists) {
+          if (ours === 0 && !pathExists) {
             return finish(`${tombstone}${RECORD_MARKERS.alreadyRemoved}`)
           }
           return ok(`${tombstone}${RECORD_MARKERS.removedConflict}`)
@@ -406,20 +420,15 @@ export function createFakeRemote(options = {}) {
         if (ours === 0) {
           if (pathExists) return ok(RECORD_MARKERS.pathTaken)
           if (onbranch !== 0) return ok(RECORD_MARKERS.recoverBranchElsewhere)
-          if (!branchExisting) {
-            const failure = writeTombstone()
-            if (failure) return ok(failure)
-            return finish(
-              `${RECORD_MARKERS.removedFile}${removedPayload}@${RECORD_MARKERS.removedEnd}${RECORD_MARKERS.alreadyRemoved}`,
-            )
+          if (branchExisting) {
+            const baseFailure = verifyBase()
+            if (baseFailure) return ok(baseFailure)
           }
-          const baseFailure = verifyBase()
-          if (baseFailure) return ok(baseFailure)
-          if (world.failBranchDelete) return ok(RECORD_MARKERS.cleanupBranchDeleteFailed)
-          world.branches.delete(branch)
           const failure = writeTombstone()
           if (failure) return ok(failure)
-          return finish(RECORD_MARKERS.removed)
+          return finish(
+            `${RECORD_MARKERS.removedFile}${removedPayload}@${RECORD_MARKERS.removedEnd}${RECORD_MARKERS.alreadyRemoved}`,
+          )
         }
         if (ours !== 1) return ok(RECORD_MARKERS.recoverTreeCount)
         if (onbranch !== 1) return ok(RECORD_MARKERS.recoverBranchElsewhere)
@@ -432,11 +441,10 @@ export function createFakeRemote(options = {}) {
         if (baseFailure) return ok(baseFailure)
         if (world.statusFailed.has(path)) return ok(RECORD_MARKERS.cleanupStatusFailed)
         if (world.dirty.has(path)) return ok(RECORD_MARKERS.cleanupDirty)
+        if (world.modulesFailed.has(path)) return ok(RECORD_MARKERS.cleanupStatusFailed)
         if (world.submodules.has(path)) return ok(RECORD_MARKERS.cleanupSubmodule)
         if (world.failCleanupRemove) return ok(RECORD_MARKERS.cleanupRemoveFailed)
         world.worktrees.splice(0, world.worktrees.length, ...world.worktrees.filter((entry) => entry.path !== path))
-        if (world.failBranchDelete) return ok(RECORD_MARKERS.cleanupBranchDeleteFailed)
-        world.branches.delete(branch)
         const failure = writeTombstone()
         if (failure) return ok(failure)
         return finish(RECORD_MARKERS.removed)

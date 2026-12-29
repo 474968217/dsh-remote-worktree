@@ -68,10 +68,8 @@ export const RECORD_MARKERS = {
   cleanupInUse: '__RWT_CLEANUP_IN_USE__',
   cleanupSubmodule: '__RWT_CLEANUP_SUBMODULE__',
   cleanupDirty: '__RWT_CLEANUP_DIRTY__',
-  cleanupUnmerged: '__RWT_CLEANUP_UNMERGED__',
   cleanupStatusFailed: '__RWT_CLEANUP_STATUS_FAILED__',
   cleanupRemoveFailed: '__RWT_CLEANUP_REMOVE_FAILED__',
-  cleanupBranchDeleteFailed: '__RWT_CLEANUP_BRANCH_DELETE_FAILED__',
   removedFile: '__RWT_REMOVED_FILE__',
   removedEnd: '__RWT_REMOVED_END__',
   removedUnreadable: '__RWT_REMOVED_UNREADABLE__',
@@ -1097,13 +1095,14 @@ function inspectScript(options: {
 }
 
 /**
- * Remove one verified worktree and its plugin branch under the same record lock. Every gate runs
+ * Remove one verified worktree under the same record lock, keeping its plugin branch. Every gate runs
  * inside the lock in one remote script: the claim, the creation record and the baseline are compared
  * byte for byte with this Session's identity, the other Sessions' records are checked against the
  * scan digest, the worktree is proven to be the only one at its path and on its branch, its common
  * directory and HEAD are checked, the baseline must be a resolvable ancestor of the branch, the
- * tree must be clean and free of submodules, and only then are non-forced remove and branch delete
- * attempted. A tombstone is published last. Anything unverifiable keeps the tree in place.
+ * tree must be clean and its Git modules directory must not exist, and only then is a non-forced
+ * remove attempted. Branches are never deleted and an unmerged branch does not retain the tree. A
+ * tombstone is published last. Anything unverifiable keeps the tree in place.
  */
 function cleanupScript(options: {
   readonly repo: string
@@ -1166,7 +1165,6 @@ function cleanupScript(options: {
     `if ! git -C "$repo" cat-file -e "$basecommit^{commit}" >/dev/null 2>&1; then printf '${RECORD_MARKERS.baseUnknown}'; return 1; fi;`,
     `if ! git -C "$repo" rev-parse --verify "refs/heads/$branch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.branchMissing}'; return 1; fi;`,
     `if ! git -C "$repo" merge-base --is-ancestor "$basecommit" "refs/heads/$branch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.baseUnknown}'; return 1; fi;`,
-    `if ! git -C "$repo" merge-base --is-ancestor "refs/heads/$branch" "refs/heads/$basebranch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.cleanupUnmerged}'; return 1; fi;`,
     `return 0;`,
     `};`,
     `rwt_write_tombstone() {`,
@@ -1201,21 +1199,16 @@ function cleanupScript(options: {
     `if ! raw=$(cksum < "$removed" 2>/dev/null) || ! clean=$(LC_ALL=C tr -d '\\000' < "$removed" 2>/dev/null | cksum 2>/dev/null) || [ "$raw" != "$clean" ]; then printf '${RECORD_MARKERS.removedUnreadable}'; return 0; fi;`,
     `if ! content=$(cat "$removed" 2>/dev/null); then printf '${RECORD_MARKERS.removedUnreadable}'; return 0; fi;`,
     `printf '${RECORD_MARKERS.removedFile}%s@${RECORD_MARKERS.removedEnd}' "$content";`,
-    `if [ "$ours" = "0" ] && [ "$branchExisting" = "0" ] && [ ! -e "$path" ]; then printf '${RECORD_MARKERS.alreadyRemoved}'; else printf '${RECORD_MARKERS.removedConflict}'; fi;`,
+    `if [ "$ours" = "0" ] && [ ! -e "$path" ] && [ ! -L "$path" ]; then printf '${RECORD_MARKERS.alreadyRemoved}'; else printf '${RECORD_MARKERS.removedConflict}'; fi;`,
     `return 0;`,
     `fi;`,
     `if [ "$ours" = "0" ]; then`,
-    `if [ -e "$path" ]; then printf '${RECORD_MARKERS.pathTaken}'; return 0; fi;`,
+    `if [ -e "$path" ] || [ -L "$path" ]; then printf '${RECORD_MARKERS.pathTaken}'; return 0; fi;`,
     `if [ "$onbranch" != "0" ]; then printf '${RECORD_MARKERS.recoverBranchElsewhere}'; return 0; fi;`,
-    `if [ "$branchExisting" = "0" ]; then`,
+    `if [ "$branchExisting" = "1" ]; then if ! rwt_verify_base; then return 0; fi; fi;`,
     `if ! rwt_write_tombstone; then return 0; fi;`,
     `printf '${RECORD_MARKERS.removedFile}%s@${RECORD_MARKERS.removedEnd}' "$removedpayload";`,
     `printf '${RECORD_MARKERS.alreadyRemoved}'; return 0;`,
-    `fi;`,
-    `if ! rwt_verify_base; then return 0; fi;`,
-    `if ! git -C "$repo" branch -d "$branch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.cleanupBranchDeleteFailed}'; return 0; fi;`,
-    `if ! rwt_write_tombstone; then return 0; fi;`,
-    `printf '${RECORD_MARKERS.removed}'; return 0;`,
     `fi;`,
     `if [ "$ours" != "1" ]; then printf '${RECORD_MARKERS.recoverTreeCount}'; return 0; fi;`,
     `if [ "$onbranch" != "1" ]; then printf '${RECORD_MARKERS.recoverBranchElsewhere}'; return 0; fi;`,
@@ -1234,10 +1227,10 @@ function cleanupScript(options: {
     `if ! rwt_verify_base; then return 0; fi;`,
     `if ! dirty=$(git -C "$path" status --porcelain=v1 --untracked-files=all --ignore-submodules=none 2>/dev/null); then printf '${RECORD_MARKERS.cleanupStatusFailed}'; return 0; fi;`,
     `if [ -n "$dirty" ]; then printf '${RECORD_MARKERS.cleanupDirty}'; return 0; fi;`,
-    `sub=$(git -C "$path" submodule status 2>/dev/null) || sub=;`,
-    `if [ -n "$sub" ] || [ -f "$path/.gitmodules" ]; then printf '${RECORD_MARKERS.cleanupSubmodule}'; return 0; fi;`,
+    `if ! modules=$(git -C "$path" rev-parse --git-path modules 2>/dev/null) || [ -z "$modules" ]; then printf '${RECORD_MARKERS.cleanupStatusFailed}'; return 0; fi;`,
+    `case "$modules" in /*) ;; *) modules="$path/$modules" ;; esac;`,
+    `if [ -e "$modules" ] || [ -L "$modules" ]; then printf '${RECORD_MARKERS.cleanupSubmodule}'; return 0; fi;`,
     `if ! git -C "$repo" worktree remove -- "$path" >/dev/null 2>&1; then printf '${RECORD_MARKERS.cleanupRemoveFailed}'; return 0; fi;`,
-    `if ! git -C "$repo" branch -d "$branch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.cleanupBranchDeleteFailed}'; return 0; fi;`,
     `if ! rwt_write_tombstone; then return 0; fi;`,
     `printf '${RECORD_MARKERS.removed}'; return 0;`,
     `};`,
@@ -1279,10 +1272,12 @@ function restoreInspectScript(options: {
 type RestoreScriptMode = 'prepare' | 'verify' | 'commit'
 
 /**
- * One restore stage under the record lock. Nothing is forced or reset: an absent path and branch
- * are recreated with a non-forced git worktree add, an existing tree is only adopted when it is
- * provably this Session's clean own tree at the recorded base commit, and the final stage removes
- * the tombstone only after the tree, mirror and Session working directory were verified.
+ * One restore stage under the record lock. Nothing is forced or reset: an absent branch is
+ * recreated with a non-forced git worktree add, an existing retained branch is reattached with a
+ * non-forced git worktree add that keeps its commits, an existing tree is only adopted when it is
+ * provably this Session's clean own tree on its branch with the recorded base commit as an
+ * ancestor of HEAD, and the final stage removes the tombstone only after the tree, mirror and
+ * Session working directory were verified.
  */
 function restoreScript(options: {
   readonly mode: RestoreScriptMode
@@ -1384,7 +1379,9 @@ function restoreScript(options: {
     `case "$gd" in /*) ;; *) gd="$path/$gd" ;; esac;`,
     `if [ -e "$gd/locked" ]; then printf '${RECORD_MARKERS.cleanupInUse}'; return 1; fi;`,
     `if ! head=$(git -C "$path" rev-parse --verify HEAD 2>/dev/null); then printf '${RECORD_MARKERS.restoreUnverified}'; return 1; fi;`,
-    `if [ "$head" != "$basecommit" ]; then printf '${RECORD_MARKERS.restoreUnverified}'; return 1; fi;`,
+    `if ! branchhead=$(git -C "$repo" rev-parse --verify "refs/heads/$branch" 2>/dev/null); then printf '${RECORD_MARKERS.branchMissing}'; return 1; fi;`,
+    `if [ "$head" != "$branchhead" ]; then printf '${RECORD_MARKERS.restoreUnverified}'; return 1; fi;`,
+    `if ! git -C "$repo" merge-base --is-ancestor "$basecommit" "$head" >/dev/null 2>&1; then printf '${RECORD_MARKERS.baseUnknown}'; return 1; fi;`,
     `if ! dirty=$(git -C "$path" status --porcelain=v1 --untracked-files=all --ignore-submodules=none 2>/dev/null); then printf '${RECORD_MARKERS.cleanupStatusFailed}'; return 1; fi;`,
     `if [ -n "$dirty" ]; then printf '${RECORD_MARKERS.cleanupDirty}'; return 1; fi;`,
     `return 0;`,
@@ -1424,8 +1421,13 @@ function restoreScript(options: {
       `ours=$(echo "$list" | grep -c -F -x -e "worktree $path" -e "worktree $phys") || ours=0;`,
       `onbranch=$(echo "$list" | grep -c -F -x "branch refs/heads/$branch") || onbranch=0;`,
       `branchExisting=0; if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then branchExisting=1; fi;`,
-      `if [ "$ours" = "0" ] && [ "$onbranch" = "0" ] && [ "$branchExisting" = "0" ] && [ ! -e "$path" ] && [ ! -L "$path" ]; then`,
+      `if [ "$ours" = "0" ] && [ "$onbranch" = "0" ] && [ ! -e "$path" ] && [ ! -L "$path" ]; then`,
+      `if [ "$branchExisting" = "1" ]; then`,
+      `if ! git -C "$repo" merge-base --is-ancestor "$basecommit" "refs/heads/$branch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.baseUnknown}'; return 0; fi;`,
+      `if ! git -C "$repo" worktree add "$path" "$branch" >/dev/null 2>&1; then printf '${RECORD_MARKERS.restoreAddFailed}'; return 0; fi;`,
+      `else`,
       `if ! git -C "$repo" worktree add -b "$branch" "$path" "$basecommit" >/dev/null 2>&1; then printf '${RECORD_MARKERS.restoreAddFailed}'; return 0; fi;`,
+      `fi;`,
       `if ! rwt_verify_tree; then return 0; fi;`,
       `printf '${RECORD_MARKERS.restoreReady}'; return 0;`,
       `fi;`,
@@ -1757,9 +1759,6 @@ function cleanupOutcome(stdout: string, target: CleanupTarget): CleanupOutcome {
   if (has(RECORD_MARKERS.branchMissing)) {
     return retainedCleanup('WORKTREE_BRANCH_MISSING', 'The worktree branch is missing; the worktree was left in place.')
   }
-  if (has(RECORD_MARKERS.cleanupUnmerged)) {
-    return retainedCleanup('WORKTREE_UNMERGED', 'The worktree branch has not been merged into its recorded base branch; the worktree was left in place.')
-  }
   if (has(RECORD_MARKERS.cleanupDirty)) {
     return retainedCleanup('WORKTREE_DIRTY', 'The worktree has uncommitted changes; the worktree was left in place.')
   }
@@ -1785,9 +1784,6 @@ function cleanupOutcome(stdout: string, target: CleanupTarget): CleanupOutcome {
   if (has(RECORD_MARKERS.cleanupRemoveFailed)) {
     return retainedCleanup('WORKTREE_REMOVE_FAILED', 'git worktree remove refused to remove the worktree; the worktree was left in place.')
   }
-  if (has(RECORD_MARKERS.cleanupBranchDeleteFailed)) {
-    return retainedCleanup('WORKTREE_BRANCH_DELETE_FAILED', 'The worktree was removed but git branch -d refused to delete the branch; the branch was left in place.')
-  }
   if (has(RECORD_MARKERS.recordFailed)) {
     return retainedCleanup('WORKTREE_RECORD_UNWRITTEN', 'The removal tombstone could not be written; any deletion already made is recognized as already removed on retry.')
   }
@@ -1808,9 +1804,9 @@ function cleanupOutcome(stdout: string, target: CleanupTarget): CleanupOutcome {
 }
 
 /**
- * Remove one verified worktree and its plugin branch, or report why it must be kept. Every
- * unverifiable condition returns a retained outcome; only transport and unknown command failures
- * are thrown as HandoffFailure so the caller can schedule another check.
+ * Remove one verified worktree while keeping its plugin branch, or report why it must be kept.
+ * Every unverifiable condition returns a retained outcome; only transport and unknown command
+ * failures are thrown as HandoffFailure so the caller can schedule another check.
  */
 export async function removeRemoteWorktree(
   runner: RemoteRunner,
@@ -2188,7 +2184,7 @@ function restoreOutcome(stdout: string): RestoreOutcome {
     has(RECORD_MARKERS.recoverBranchElsewhere) ||
     has(RECORD_MARKERS.cleanupStatusFailed)
   ) {
-    return restoreRetained('WORKTREE_OWNERSHIP_UNVERIFIED', 'An existing worktree could not be verified as this Session\'s clean tree at the recorded base commit; the worktree was not restored.')
+    return restoreRetained('WORKTREE_OWNERSHIP_UNVERIFIED', 'An existing worktree could not be verified as this Session\'s clean tree on its branch at the recorded baseline; the worktree was not restored.')
   }
   if (has(RECORD_MARKERS.cleanupDirty)) {
     return restoreRetained('WORKTREE_DIRTY', 'The worktree has uncommitted changes; the worktree was not restored or changed.')
@@ -2208,7 +2204,7 @@ function restoreOutcome(stdout: string): RestoreOutcome {
   return restoreRetained('WORKTREE_RESTORE_UNCONFIRMED', 'The remote restore reported no known outcome; the worktree was not restored.')
 }
 
-/** Recreate the worktree and plugin branch from the recorded baseline, or verify an exact own tree. */
+/** Recreate missing worktree state from the recorded baseline, reattach a retained branch, or verify an exact own tree. */
 export async function prepareRemoteWorktreeRestore(
   runner: RemoteRunner,
   plan: RestoreInspection,

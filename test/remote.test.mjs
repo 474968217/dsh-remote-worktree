@@ -12,12 +12,15 @@ import {
   createRemoteRunner,
   discoverWorktreeOwnership,
   ensureRemoteWorktree,
+  commitRemoteWorktreeRestore,
+  inspectRemoteRestore,
   isUsableAlias,
   loadDeckBridge,
   normalizeRemotePath,
   ownershipRecord,
   parseWorktreeList,
   poolConfig,
+  prepareRemoteWorktreeRestore,
   realpathOf,
   removeRemoteWorktree,
   resolveSourceTarget,
@@ -1617,7 +1620,7 @@ test("resolveWorktreeOwnership refuses missing, unreadable and conflicting recor
   await failsWith("WORKTREE_BASE_UNKNOWN", () => resolveWorktreeOwnership(foreignBase, bindingOf(), signal))
 })
 
-test("a clean merged worktree is removed with its branch and a tombstone", async () => {
+test("a clean worktree is removed with a tombstone while its branch stays", async () => {
   const { runner, target, outcome } = await cleanupOf()
   assert.deepEqual(outcome, { status: "removed", reason: null })
   const record = runner.world.records.get(SHORT)
@@ -1632,16 +1635,24 @@ test("a clean merged worktree is removed with its branch and a tombstone", async
   assert.ok(Number.isFinite(removed.removedAt))
   assert.deepEqual(removed, worktreeRemovedRecord(target, removed.removedAt))
   assert.equal(runner.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(runner.world.branches.has(BRANCH), false)
+  assert.equal(runner.world.branches.has(BRANCH), true)
   const cleanup = runner.runs.filter((command) => command.includes(RECORD_MARKERS.cleanupMode)).at(-1)
   assert.ok(cleanup.includes("flock -n 9"))
   assert.ok(cleanup.includes('git -C "$repo" worktree remove -- "$path"'))
-  assert.ok(cleanup.includes('git -C "$repo" branch -d "$branch"'))
+  assert.ok(cleanup.includes("rev-parse --git-path modules"))
+  assert.ok(cleanup.includes('[ -e "$modules" ] || [ -L "$modules" ]'))
   assert.ok(cleanup.includes("merge-base --is-ancestor"))
   assert.ok(cleanup.includes("status --porcelain=v1 --untracked-files=all --ignore-submodules=none"))
   assert.ok(!cleanup.includes("--force"))
+  assert.ok(!cleanup.includes("branch -d"))
   assert.ok(!cleanup.includes("branch -D"))
+  assert.ok(!cleanup.includes('merge-base --is-ancestor "refs/heads/$branch" "refs/heads/$basebranch"'))
+  assert.ok(!cleanup.includes("submodule status"))
+  assert.ok(!cleanup.includes(".gitmodules"))
+  assert.ok(!cleanup.includes("UNMERGED"))
+  assert.ok(!cleanup.includes("BRANCH_DELETE"))
   assert.deepEqual(await removeRemoteWorktree(runner, target, signal), { status: "already_removed", reason: null })
+  assert.equal(runner.world.branches.has(BRANCH), true)
 })
 
 test("cleanup frames its tombstone with the @ separator and is idempotent on retry", async () => {
@@ -1688,7 +1699,7 @@ test("a tombstone frame with a missing or altered @ separator is rejected", asyn
   }
 })
 
-test("a framed tombstone conflicts while the tree, branch or path remains", async () => {
+test("a framed tombstone conflicts while the tree or path remains and accepts a retained branch", async () => {
   const tombstone = JSON.stringify(worktreeRemovedRecord(bindingOf(), 9))
   const tree = await primed()
   tree.runner.world.records.get(SHORT).removed = tombstone
@@ -1702,8 +1713,7 @@ test("a framed tombstone conflicts while the tree, branch or path remains", asyn
   branch.runner.world.worktrees.splice(0)
   branch.runner.world.records.get(SHORT).removed = tombstone
   const branchOutcome = await removeRemoteWorktree(branch.runner, branch.target, signal)
-  assert.equal(branchOutcome.status, "retained")
-  assert.equal(branchOutcome.reason.code, "WORKTREE_RECORD_CONFLICT")
+  assert.deepEqual(branchOutcome, { status: "already_removed", reason: null })
   assert.equal(branch.runner.world.branches.has(BRANCH), true)
   assert.equal(branch.runner.world.records.get(SHORT).removed, tombstone)
   const occupied = await primed()
@@ -1723,19 +1733,19 @@ test("a cleanup retry after a lost response is idempotent", async () => {
   const record = runner.world.records.get(SHORT)
   assert.ok(record.removed)
   assert.equal(runner.world.worktrees.length, 0)
-  assert.equal(runner.world.branches.has(BRANCH), false)
+  assert.equal(runner.world.branches.has(BRANCH), true)
   assert.deepEqual(await removeRemoteWorktree(runner, target, signal), { status: "already_removed", reason: null })
   assert.equal(runner.world.cleanupCount, 2)
   assert.deepEqual(await removeRemoteWorktree(runner, target, signal), { status: "already_removed", reason: null })
   assert.equal(runner.world.cleanupCount, 3)
 })
 
-test("an absent worktree with a remaining branch has only the branch removed and is tombstoned", async () => {
+test("an absent worktree with a retained branch is tombstoned and reported already removed", async () => {
   const { runner, target } = await primed()
   runner.world.worktrees.splice(0)
   const outcome = await removeRemoteWorktree(runner, target, signal)
-  assert.deepEqual(outcome, { status: "removed", reason: null })
-  assert.equal(runner.world.branches.has(BRANCH), false)
+  assert.deepEqual(outcome, { status: "already_removed", reason: null })
+  assert.equal(runner.world.branches.has(BRANCH), true)
   const removed = JSON.parse(runner.world.records.get(SHORT).removed)
   assert.deepEqual(removed, worktreeRemovedRecord(target, removed.removedAt))
 })
@@ -1765,9 +1775,9 @@ test("cleanup retains a worktree whose state cannot be proven safe", async () =>
   const cases = [
     [{ dirty: [WORKTREE] }, "WORKTREE_DIRTY"],
     [{ submodules: [WORKTREE] }, "WORKTREE_SUBMODULE"],
+    [{ modulesFailed: [WORKTREE] }, "WORKTREE_OWNERSHIP_UNVERIFIED"],
     [{ gitLocked: [WORKTREE] }, "WORKTREE_IN_USE"],
     [{ statusFailed: [WORKTREE] }, "WORKTREE_OWNERSHIP_UNVERIFIED"],
-    [{ unmergedBranches: [BRANCH] }, "WORKTREE_UNMERGED"],
     [{ looseBranches: [BRANCH] }, "WORKTREE_BASE_UNKNOWN"],
   ]
   for (const [options, code] of cases) {
@@ -1775,6 +1785,17 @@ test("cleanup retains a worktree whose state cannot be proven safe", async () =>
     assert.equal(runner.world.cleanupCount, 1)
     assertRetainedTree(runner, outcome, code)
   }
+})
+
+test("an unmerged branch does not retain a clean worktree and keeps its commits", async () => {
+  const ahead = "b".repeat(40)
+  const { runner, target, outcome } = await cleanupOf({ branchHeads: { [BRANCH]: ahead } })
+  assert.deepEqual(outcome, { status: "removed", reason: null })
+  assert.equal(runner.world.worktrees.some((entry) => entry.path === WORKTREE), false)
+  assert.equal(runner.world.branches.has(BRANCH), true)
+  assert.equal(runner.world.branchHeads.get(BRANCH), ahead)
+  const removed = JSON.parse(runner.world.records.get(SHORT).removed)
+  assert.deepEqual(removed, worktreeRemovedRecord(target, removed.removedAt))
 })
 
 test("cleanup retains a worktree when its recorded baseline cannot be resolved", async () => {
@@ -1793,6 +1814,14 @@ test("cleanup retains a worktree when its recorded baseline cannot be resolved",
   const baseDamaged = await primed()
   baseDamaged.runner.world.records.get(SHORT).base = baseOf() + String.fromCharCode(0)
   assertRetainedTree(baseDamaged.runner, await removeRemoteWorktree(baseDamaged.runner, baseDamaged.target, signal), "WORKTREE_BASE_UNKNOWN")
+  const absent = await primed()
+  absent.runner.world.worktrees.splice(0)
+  absent.runner.world.baseBranches.delete(BASE_BRANCH)
+  const absentOutcome = await removeRemoteWorktree(absent.runner, absent.target, signal)
+  assert.equal(absentOutcome.status, "retained")
+  assert.equal(absentOutcome.reason.code, "WORKTREE_BASE_UNKNOWN")
+  assert.equal(absent.runner.world.branches.has(BRANCH), true)
+  assert.equal(absent.runner.world.records.get(SHORT).removed, null)
 })
 
 test("cleanup retains a worktree whose branch disappeared", async () => {
@@ -1921,31 +1950,94 @@ test("a refused worktree removal retains everything", async () => {
   assertRetainedTree(runner, outcome, "WORKTREE_REMOVE_FAILED")
 })
 
-test("a failed branch deletion is retained and completed on retry", async () => {
-  const { runner, target, outcome } = await cleanupOf({ failBranchDelete: true })
-  assert.equal(outcome.status, "retained")
-  assert.equal(outcome.reason.code, "WORKTREE_BRANCH_DELETE_FAILED")
-  assert.equal(runner.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(runner.world.branches.has(BRANCH), true)
-  assert.equal(runner.world.records.get(SHORT).removed, null)
-  runner.world.failBranchDelete = false
-  assert.deepEqual(await removeRemoteWorktree(runner, target, signal), { status: "removed", reason: null })
-  assert.equal(runner.world.branches.has(BRANCH), false)
-  const removed = JSON.parse(runner.world.records.get(SHORT).removed)
-  assert.deepEqual(removed, worktreeRemovedRecord(target, removed.removedAt))
-})
-
 test("a failed tombstone write is recognized on retry after deletion", async () => {
   const { runner, target, outcome } = await cleanupOf({ failTombstone: true })
   assert.equal(outcome.status, "retained")
   assert.equal(outcome.reason.code, "WORKTREE_RECORD_UNWRITTEN")
   assert.equal(runner.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(runner.world.branches.has(BRANCH), false)
+  assert.equal(runner.world.branches.has(BRANCH), true)
   assert.equal(runner.world.records.get(SHORT).removed, null)
   runner.world.failTombstone = false
   assert.deepEqual(await removeRemoteWorktree(runner, target, signal), { status: "already_removed", reason: null })
   const removed = JSON.parse(runner.world.records.get(SHORT).removed)
   assert.deepEqual(removed, worktreeRemovedRecord(target, removed.removedAt))
+})
+
+test("restore reattaches a retained branch without resetting its commits", async () => {
+  const ahead = "b".repeat(40)
+  const { runner } = await cleanupOf()
+  runner.world.branchHeads.set(BRANCH, ahead)
+  runner.world.knownCommits.add(ahead)
+  const plan = await inspectRemoteRestore(runner, bindingOf(), signal)
+  assert.notEqual(plan.removedPayload, null)
+  const prepared = await prepareRemoteWorktreeRestore(runner, plan, signal)
+  assert.deepEqual(prepared, { status: "prepared", reason: null })
+  assert.equal(runner.world.branches.has(BRANCH), true)
+  assert.equal(runner.world.branchHeads.get(BRANCH), ahead)
+  const prepareRun = runner.runs.filter((command) => command.includes(RECORD_MARKERS.restorePrepare)).at(-1)
+  assert.ok(prepareRun.includes('git -C "$repo" worktree add "$path" "$branch"'))
+  assert.ok(!prepareRun.includes("--force"))
+  assert.ok(!prepareRun.includes("reset --hard"))
+  const committed = await commitRemoteWorktreeRestore(runner, plan, signal)
+  assert.deepEqual(committed, { status: "restored", reason: null })
+  assert.equal(runner.world.records.get(SHORT).removed, null)
+  assert.equal(runner.world.worktrees.filter((entry) => entry.path === WORKTREE).length, 1)
+  assert.equal(runner.world.worktrees.find((entry) => entry.path === WORKTREE).branch, BRANCH)
+  assert.equal(runner.world.branchHeads.get(BRANCH), ahead)
+})
+
+test("restore creates a missing branch at the recorded baseline for a legacy tombstone", async () => {
+  const { runner } = await cleanupOf()
+  runner.world.branches.delete(BRANCH)
+  const plan = await inspectRemoteRestore(runner, bindingOf(), signal)
+  const prepared = await prepareRemoteWorktreeRestore(runner, plan, signal)
+  assert.deepEqual(prepared, { status: "prepared", reason: null })
+  assert.equal(runner.world.branches.has(BRANCH), true)
+  const prepareRun = runner.runs.filter((command) => command.includes(RECORD_MARKERS.restorePrepare)).at(-1)
+  assert.ok(prepareRun.includes('git -C "$repo" worktree add -b "$branch" "$path" "$basecommit"'))
+  assert.ok(!prepareRun.includes("--force"))
+  const committed = await commitRemoteWorktreeRestore(runner, plan, signal)
+  assert.deepEqual(committed, { status: "restored", reason: null })
+  assert.equal(runner.world.records.get(SHORT).removed, null)
+  assert.equal(runner.world.worktrees.filter((entry) => entry.path === WORKTREE).length, 1)
+})
+
+test("restore fails closed when a retained branch diverges from the recorded baseline", async () => {
+  const { runner } = await cleanupOf()
+  runner.world.looseBranches.add(BRANCH)
+  const plan = await inspectRemoteRestore(runner, bindingOf(), signal)
+  const prepared = await prepareRemoteWorktreeRestore(runner, plan, signal)
+  assert.equal(prepared.status, "retained")
+  assert.equal(prepared.reason.code, "WORKTREE_BASE_UNKNOWN")
+  assert.equal(runner.world.worktrees.some((entry) => entry.path === WORKTREE), false)
+  assert.equal(runner.world.branches.has(BRANCH), true)
+  assert.notEqual(runner.world.records.get(SHORT).removed, null)
+})
+
+test("restore adopts an existing tree on its branch with commits past the baseline and rejects a moved branch", async () => {
+  const ahead = "b".repeat(40)
+  const { runner } = await cleanupOf()
+  runner.world.branchHeads.set(BRANCH, ahead)
+  runner.world.knownCommits.add(ahead)
+  runner.world.worktrees.push({ path: WORKTREE, branch: BRANCH })
+  runner.world.worktreeHead.set(WORKTREE, ahead)
+  const plan = await inspectRemoteRestore(runner, bindingOf(), signal)
+  const prepared = await prepareRemoteWorktreeRestore(runner, plan, signal)
+  assert.deepEqual(prepared, { status: "prepared", reason: null })
+  const committed = await commitRemoteWorktreeRestore(runner, plan, signal)
+  assert.deepEqual(committed, { status: "restored", reason: null })
+
+  const moved = await cleanupOf()
+  const other = "c".repeat(40)
+  moved.runner.world.branchHeads.set(BRANCH, ahead)
+  moved.runner.world.knownCommits.add(ahead)
+  moved.runner.world.worktrees.push({ path: WORKTREE, branch: BRANCH })
+  moved.runner.world.worktreeHead.set(WORKTREE, other)
+  const movedPlan = await inspectRemoteRestore(moved.runner, bindingOf(), signal)
+  const rejected = await prepareRemoteWorktreeRestore(moved.runner, movedPlan, signal)
+  assert.equal(rejected.status, "retained")
+  assert.equal(rejected.reason.code, "WORKTREE_OWNERSHIP_UNVERIFIED")
+  assert.notEqual(moved.runner.world.records.get(SHORT).removed, null)
 })
 
 test("discoverWorktreeOwnership derives the verified target from a worktree path alone", async () => {

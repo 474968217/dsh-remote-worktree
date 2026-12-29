@@ -467,7 +467,7 @@ test("a clean archived worktree is removed and the outcome persists across resta
   assert.equal(record.reason, null)
   assert.equal(record.attempts, 1)
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(harness.remote.world.branches.has(BRANCH), false)
+  assert.equal(harness.remote.world.branches.has(BRANCH), true)
   assert.notEqual(harness.remote.world.records.get(SHORT).removed, null)
   await waitFor(() => harness.control.closed >= 1, "runner closed")
   assert.ok(harness.control.closed >= 1)
@@ -504,13 +504,17 @@ test("a dirty worktree is retained with its reason and no branch is deleted", as
   assert.equal(readState(harness.profileDir).records[0].reason.code, "WORKTREE_DIRTY")
 })
 
-test("unmerged commits and submodules are retained without automatic retries", async (t) => {
-  const unmerged = await makeHarness({ fakeOptions: { unmergedBranches: [BRANCH] } })
+test("unmerged commits do not block cleanup and submodules are retained without automatic retries", async (t) => {
+  const ahead = "b".repeat(40)
+  const unmerged = await makeHarness({ fakeOptions: { branchHeads: { [BRANCH]: ahead } } })
   t.after(unmerged.cleanupDir)
   await unmerged.archive()
-  const kept = await waitFor(exists(unmerged, TARGET, "retained"), "unmerged retained")
-  assert.equal(kept.reason.code, "WORKTREE_UNMERGED")
-  assert.equal(unmerged.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  const removed = await waitFor(exists(unmerged, TARGET, "removed"), "unmerged removed")
+  assert.equal(removed.reason, null)
+  assert.equal(unmerged.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
+  assert.equal(unmerged.remote.world.branches.has(BRANCH), true)
+  assert.equal(unmerged.remote.world.branchHeads.get(BRANCH), ahead)
+  assert.notEqual(unmerged.remote.world.records.get(SHORT).removed, null)
 
   const submodule = await makeHarness({ fakeOptions: { submodules: [WORKTREE] } })
   t.after(submodule.cleanupDir)
@@ -518,6 +522,7 @@ test("unmerged commits and submodules are retained without automatic retries", a
   const retained = await waitFor(exists(submodule, TARGET, "retained"), "submodule retained")
   assert.equal(retained.reason.code, "WORKTREE_SUBMODULE")
   assert.equal(submodule.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  assert.equal(submodule.remote.world.branches.has(BRANCH), true)
 
   await unmerged.emitStatus()
   await submodule.emitStatus()
@@ -1775,10 +1780,10 @@ async function removedHarness(t, options = {}) {
   return harness
 }
 
-test("restoring a removed worktree recreates it, retains the record, and cleanup can remove it again", async (t) => {
+test("restoring a removed worktree reattaches its retained branch, retains the record, and cleanup can remove it again", async (t) => {
   const harness = await removedHarness(t)
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(harness.remote.world.branches.has(BRANCH), false)
+  assert.equal(harness.remote.world.branches.has(BRANCH), true)
   assert.notEqual(harness.remote.world.records.get(SHORT).removed, null)
 
   const restored = await harness.coordinator.restore(TARGET)
@@ -1799,6 +1804,10 @@ test("restoring a removed worktree recreates it, retains the record, and cleanup
   ])
   assert.equal(harness.remote.runs.some((command) => command.includes(RECORD_MARKERS.restorePrepare)), true)
   assert.equal(harness.remote.runs.some((command) => command.includes(RECORD_MARKERS.restoreCommit)), true)
+  const prepareRun = harness.remote.runs.filter((command) => command.includes(RECORD_MARKERS.restorePrepare)).at(-1)
+  assert.ok(prepareRun.includes('git -C "$repo" worktree add "$path" "$branch"'))
+  assert.ok(!prepareRun.includes("--force"))
+  assert.ok(!prepareRun.includes("reset --hard"))
   await waitFor(() => persistedStatus(harness, "retained")() && readState(harness.profileDir).records[0].reason.code === "WORKTREE_RESTORED", "restored persisted")
   const persisted = readState(harness.profileDir).records[0]
   assert.equal(persisted.status, "retained")
@@ -1815,7 +1824,7 @@ test("restoring a removed worktree recreates it, retains the record, and cleanup
   const cleaned = await harness.coordinator.cleanup(TARGET)
   assert.equal(cleaned.status, "removed")
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(harness.remote.world.branches.has(BRANCH), false)
+  assert.equal(harness.remote.world.branches.has(BRANCH), true)
   assert.notEqual(harness.remote.world.records.get(SHORT).removed, null)
   assert.equal(harness.remote.world.cleanupCount, 2)
   await waitFor(persistedStatus(harness, "removed"), "removed again persisted")
@@ -1839,7 +1848,7 @@ test("restore keeps the removed record when the worktree path or branch is alrea
 
   const occupiedBranch = await removedHarness(t)
   occupiedBranch.remote.runs.length = 0
-  occupiedBranch.remote.world.branches.add(BRANCH)
+  occupiedBranch.remote.world.worktrees.push({ path: "/work/other-wt", branch: BRANCH })
   await assert.rejects(
     () => occupiedBranch.coordinator.restore(TARGET),
     (error) => error instanceof HandoffFailure && error.code === "WORKTREE_RESTORE_CONFLICT",
@@ -1847,6 +1856,7 @@ test("restore keeps the removed record when the worktree path or branch is alrea
   assert.equal(occupiedBranch.coordinator.get(TARGET).status, "removed")
   assert.equal(occupiedBranch.remote.world.branches.has(BRANCH), true)
   assert.equal(occupiedBranch.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
+  assert.equal(occupiedBranch.remote.world.worktrees.some((entry) => entry.branch === BRANCH), true)
   assert.notEqual(occupiedBranch.remote.world.records.get(SHORT).removed, null)
   assert.equal(occupiedBranch.ensureCalls.length, 0)
 })
@@ -1909,7 +1919,7 @@ test("an offline restore failure keeps the removed record and reports the transp
   assert.equal(readState(harness.profileDir).records[0].status, "removed")
   assert.equal(harness.ensureCalls.length, 0)
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
-  assert.equal(harness.remote.world.branches.has(BRANCH), false)
+  assert.equal(harness.remote.world.branches.has(BRANCH), true)
   assert.notEqual(harness.remote.world.records.get(SHORT).removed, null)
 
   harness.control.offline = false
