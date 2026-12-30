@@ -343,6 +343,7 @@ function makeCoordinator(world, options = {}) {
   }
   if (options.createRunner !== null) config.createRunner = options.createRunner ?? (() => world.runner)
   if (options.settings !== null) config.settings = options.settings ?? world.settings
+  if (options.cleanup) config.cleanup = options.cleanup
   const coordinator = new HandoffCoordinator(config)
   return { coordinator, lifetime }
 }
@@ -2144,4 +2145,416 @@ test("an undelivered target that loses its workspace is archived without a promp
   assert.equal(agent.inbox.nextTurn.length, 1)
   coordinator.cancel(SOURCE)
   await waitFor(() => coordinator.state(SOURCE).phase === "cancelled", "the cancel")
+})
+
+test("a verified worktree is registered for cleanup before the first prompt", async () => {
+  const world = makeWorld()
+  const registrations = []
+  const cleanup = {
+    async registerWorktree(input) {
+      registrations.push({ input, prompted: world.prompts.length, promptCalls: world.calls.filter((call) => call.startsWith("prompt:")).length })
+      return { sessionId: input.sessionId }
+    },
+  }
+  const { coordinator } = makeCoordinator(world, { cleanup })
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "delivered", "delivery")
+  assert.equal(registrations.length, 1)
+  const registered = registrations[0].input
+  assert.equal(registered.sessionId, TARGET)
+  assert.equal(registered.sourceSessionId, SOURCE)
+  assert.equal(registered.repository, "/work/demo")
+  assert.equal(registered.worktreePath, WORKTREE)
+  assert.equal(registered.branch, BRANCH)
+  assert.equal(registered.machineId, "m1")
+  assert.equal(registered.localMirror, "/mirror/x")
+  assert.equal(registered.sourceWorkspaceId, "ws-source")
+  assert.equal(registered.provider, "dsh-remote")
+  assert.ok(registered.execution)
+  assert.equal(registrations[0].prompted, 0)
+  assert.equal(registrations[0].promptCalls, 0)
+  assert.equal(world.prompts.length, 1)
+})
+
+test("a failed worktree registration blocks the prompt and a retry registers again", async () => {
+  const world = makeWorld()
+  const registrations = []
+  let fail = true
+  const cleanup = {
+    async registerWorktree(input) {
+      registrations.push(input)
+      if (fail) {
+        fail = false
+        throw new Error("the cleanup state could not be written")
+      }
+      return { sessionId: input.sessionId }
+    },
+  }
+  const { coordinator } = makeCoordinator(world, { cleanup })
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the registration failure")
+  const failed = coordinator.state(SOURCE)
+  assert.equal(failed.error.code, "WORKTREE_REGISTER_FAILED")
+  assert.match(failed.error.message, /could not be written/)
+  assert.equal(registrations.length, 1)
+  assert.deepEqual(world.prompts, [])
+  assert.equal(world.calls.filter((call) => call.startsWith("prompt:")).length, 0)
+  assert.equal(agent.inbox.nextTurn.length, 1)
+  coordinator.retry(SOURCE)
+  await waitFor(() => coordinator.state(SOURCE).phase === "delivered", "the retry")
+  assert.equal(registrations.length, 2)
+  assert.equal(registrations[1].sessionId, TARGET)
+  assert.equal(world.prompts.length, 1)
+  assert.equal(world.calls.filter((call) => call.startsWith("prompt:")).length, 1)
+})
+
+test("a retry after a refused prompt does not register the same worktree twice", async () => {
+  const world = makeWorld({ promptError: new Error("boom") })
+  const registrations = []
+  const cleanup = {
+    async registerWorktree(input) {
+      registrations.push(input)
+      return { sessionId: input.sessionId }
+    },
+  }
+  const { coordinator } = makeCoordinator(world, { cleanup })
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the failure")
+  assert.equal(registrations.length, 1)
+  world.promptError = null
+  coordinator.retry(SOURCE)
+  await waitFor(() => coordinator.state(SOURCE).phase === "delivered", "the retry")
+  assert.equal(registrations.length, 1)
+  assert.equal(world.prompts.length, 1)
+})
+
+test("a target binding that cannot be verified is never registered for cleanup", async () => {
+  const world = makeWorld({
+    mirror: (request) => ({
+      machineId: request.machineId ?? null,
+      remotePath: request.remotePath,
+      localMirror: "   ",
+      title: "x",
+      workspace: { id: "ws-target", title: "x" },
+    }),
+  })
+  const registrations = []
+  const cleanup = {
+    async registerWorktree(input) {
+      registrations.push(input)
+      return { sessionId: input.sessionId }
+    },
+  }
+  const { coordinator } = makeCoordinator(world, { cleanup })
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the binding failure")
+  assert.equal(coordinator.state(SOURCE).error.code, "TARGET_BINDING_UNVERIFIED")
+  assert.equal(registrations.length, 0)
+  assert.equal(world.prompts.length, 0)
+})
+
+function progressStages(progress) {
+  return progress.stages.map((entry) => [entry.stage, entry.state, entry.reason ?? null])
+}
+
+test("idle and armed states expose no attempt progress", () => {
+  const world = makeWorld()
+  const { coordinator } = makeCoordinator(world)
+  for (const state of [coordinator.state("unknown"), coordinator.state(SOURCE)]) {
+    assert.equal(state.progress, null)
+    assert.deepEqual(state.attemptHistory, [])
+  }
+  coordinator.arm(SOURCE, "x")
+  const armed = coordinator.state(SOURCE)
+  assert.equal(armed.progress, null)
+  assert.deepEqual(armed.attemptHistory, [])
+})
+
+test("a delivered handoff reports four ordered stages driven by real work", async () => {
+  const world = makeWorld()
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "delivered", "delivery")
+  const state = coordinator.state(SOURCE)
+  assert.equal(state.progress.attempt, 1)
+  assert.equal(state.progress.submodules, false)
+  assert.equal(state.progress.failedStage, null)
+  assert.equal(state.progress.current, null)
+  assert.equal(state.progress.error, null)
+  assert.equal(state.progress.branch, BRANCH)
+  assert.equal(state.progress.worktreePath, WORKTREE)
+  assert.equal(state.progress.baseBranch, "main")
+  assert.equal(state.progress.baseCommit, "a".repeat(40))
+  assert.deepEqual(progressStages(state.progress), [
+    ["prepare", "done", null],
+    ["checkout", "done", null],
+    ["submodules", "skipped", "disabled"],
+    ["bind", "done", null],
+  ])
+  const skipped = state.progress.stages[2]
+  assert.equal(skipped.startedAt, null)
+  assert.equal(skipped.endedAt, null)
+  assert.equal(state.progress.startedAt, 1000)
+  assert.equal(state.progress.stages[0].startedAt, 1000)
+  assert.equal(state.progress.stages[0].endedAt, 1000)
+  assert.equal(state.progress.stages[3].startedAt, 1000)
+  assert.equal(state.progress.stages[3].endedAt, 1000)
+  assert.equal(state.progress.updatedAt, 1000)
+  assert.deepEqual(state.attemptHistory, [
+    {
+      attempt: 1,
+      startedAt: 1000,
+      endedAt: 1000,
+      outcome: "delivered",
+      failedStage: null,
+      error: null,
+    },
+  ])
+})
+
+test("a settings failure marks the prepare stage and leaves the remote untouched", async () => {
+  const world = makeWorld()
+  const { coordinator } = makeCoordinator(world, { settings: null })
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the refusal")
+  const state = coordinator.state(SOURCE)
+  assert.equal(state.error.code, "SETTINGS_UNAVAILABLE")
+  assert.equal(state.progress.attempt, 1)
+  assert.equal(state.progress.failedStage, "prepare")
+  assert.equal(state.progress.error.code, "SETTINGS_UNAVAILABLE")
+  assert.deepEqual(progressStages(state.progress), [
+    ["prepare", "failed", null],
+    ["checkout", "pending", null],
+    ["submodules", "pending", null],
+    ["bind", "pending", null],
+  ])
+  assert.equal(state.attemptHistory.length, 1)
+  assert.equal(state.attemptHistory[0].attempt, 1)
+  assert.equal(state.attemptHistory[0].outcome, "failed")
+  assert.equal(state.attemptHistory[0].failedStage, "prepare")
+  assert.equal(state.attemptHistory[0].error.code, "SETTINGS_UNAVAILABLE")
+  assert.deepEqual(world.runner.runs, [])
+})
+
+test("a worktree add failure marks the checkout stage", async () => {
+  const world = makeWorld({ runner: { failAdd: true } })
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the refusal")
+  const state = coordinator.state(SOURCE)
+  assert.equal(state.error.code, "WORKTREE_ADD_FAILED")
+  assert.equal(state.progress.failedStage, "checkout")
+  assert.equal(state.progress.error.code, "WORKTREE_ADD_FAILED")
+  assert.deepEqual(progressStages(state.progress), [
+    ["prepare", "done", null],
+    ["checkout", "failed", null],
+    ["submodules", "pending", null],
+    ["bind", "pending", null],
+  ])
+  assert.equal(state.progress.stages[1].startedAt, 1000)
+  assert.equal(state.progress.stages[1].endedAt, 1000)
+  assert.equal(state.attemptHistory.length, 1)
+  assert.equal(state.attemptHistory[0].outcome, "failed")
+  assert.equal(state.attemptHistory[0].failedStage, "checkout")
+  assert.equal(state.attemptHistory[0].error.code, "WORKTREE_ADD_FAILED")
+  assert.equal(state.attemptHistory[0].startedAt, state.attemptHistory[0].endedAt)
+})
+
+test("a creation lock failure is attributed to prepare and resets checkout", async () => {
+  const world = makeWorld({ runner: { lockUnavailable: true } })
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the refusal")
+  const state = coordinator.state(SOURCE)
+  assert.equal(state.error.code, "WORKTREE_LOCK_UNAVAILABLE")
+  assert.equal(state.progress.failedStage, "prepare")
+  assert.equal(state.progress.error.code, "WORKTREE_LOCK_UNAVAILABLE")
+  assert.deepEqual(progressStages(state.progress), [
+    ["prepare", "failed", null],
+    ["checkout", "pending", null],
+    ["submodules", "pending", null],
+    ["bind", "pending", null],
+  ])
+  assert.equal(state.attemptHistory.length, 1)
+  assert.equal(state.attemptHistory[0].failedStage, "prepare")
+  assert.equal(state.attemptHistory[0].error.code, "WORKTREE_LOCK_UNAVAILABLE")
+})
+
+test("a submodule failure is recorded and its retry recovers the existing tree", async () => {
+  const world = makeWorld({ settings: { submodules: true } })
+  let failSubmodule = true
+  const run = world.runner.run.bind(world.runner)
+  world.runner.run = async (command, commandSignal) => {
+    const result = await run(command, commandSignal)
+    if (failSubmodule && command.includes("submodule update --init --recursive")) {
+      const record = world.runner.world.records.get(SHORT)
+      if (record) record.created = null
+      return { ok: true, stdout: RECORD_MARKERS.submoduleFailed, stderr: "" }
+    }
+    return result
+  }
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the refusal")
+  const failed = coordinator.state(SOURCE)
+  assert.equal(failed.error.code, "WORKTREE_SUBMODULE_FAILED")
+  assert.equal(failed.progress.failedStage, "submodules")
+  assert.equal(failed.progress.error.code, "WORKTREE_SUBMODULE_FAILED")
+  assert.deepEqual(progressStages(failed.progress), [
+    ["prepare", "done", null],
+    ["checkout", "done", null],
+    ["submodules", "failed", null],
+    ["bind", "pending", null],
+  ])
+  assert.equal(failed.attemptHistory.length, 1)
+  assert.equal(failed.attemptHistory[0].outcome, "failed")
+  assert.equal(failed.attemptHistory[0].failedStage, "submodules")
+  assert.equal(failed.attemptHistory[0].error.code, "WORKTREE_SUBMODULE_FAILED")
+  assert.equal(world.runner.world.addCount, 1)
+  assert.equal(world.runner.world.records.get(SHORT).created, null)
+  failSubmodule = false
+  coordinator.retry(SOURCE)
+  await waitFor(() => coordinator.state(SOURCE).phase === "delivered", "the retry")
+  const delivered = coordinator.state(SOURCE)
+  assert.equal(delivered.progress.attempt, 2)
+  assert.equal(delivered.progress.failedStage, null)
+  assert.equal(delivered.progress.error, null)
+  assert.deepEqual(progressStages(delivered.progress), [
+    ["prepare", "done", null],
+    ["checkout", "skipped", "already-created"],
+    ["submodules", "done", null],
+    ["bind", "done", null],
+  ])
+  assert.deepEqual(
+    delivered.attemptHistory.map((entry) => [entry.attempt, entry.outcome, entry.failedStage]),
+    [
+      [1, "failed", "submodules"],
+      [2, "delivered", null],
+    ],
+  )
+  assert.equal(delivered.attemptHistory[0].error.code, "WORKTREE_SUBMODULE_FAILED")
+  assert.equal(world.runner.world.addCount, 1)
+  assert.equal(world.runner.world.recoverCount, 1)
+})
+
+test("a bind failure records a failed attempt and a retry skips the existing worktree", async () => {
+  const world = makeWorld({ promptError: new Error("the target refused the prompt") })
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "failed", "the failure")
+  const failed = coordinator.state(SOURCE)
+  assert.equal(failed.error.code, "HANDOFF_FAILED")
+  assert.equal(failed.progress.failedStage, "bind")
+  assert.equal(failed.progress.error.code, "HANDOFF_FAILED")
+  assert.equal(failed.progress.worktreePath, WORKTREE)
+  assert.equal(failed.progress.branch, BRANCH)
+  assert.deepEqual(progressStages(failed.progress), [
+    ["prepare", "done", null],
+    ["checkout", "done", null],
+    ["submodules", "skipped", "disabled"],
+    ["bind", "failed", null],
+  ])
+  assert.equal(failed.attemptHistory.length, 1)
+  assert.equal(failed.attemptHistory[0].outcome, "failed")
+  assert.equal(failed.attemptHistory[0].failedStage, "bind")
+  assert.deepEqual(failed.attemptHistory[0].error, failed.error)
+  world.promptError = null
+  coordinator.retry(SOURCE)
+  await waitFor(() => coordinator.state(SOURCE).phase === "delivered", "the retry")
+  const delivered = coordinator.state(SOURCE)
+  assert.equal(delivered.progress.attempt, 2)
+  assert.equal(delivered.attempts, 1)
+  assert.equal(delivered.progress.failedStage, null)
+  assert.equal(delivered.progress.error, null)
+  assert.deepEqual(progressStages(delivered.progress), [
+    ["prepare", "done", null],
+    ["checkout", "skipped", "already-created"],
+    ["submodules", "skipped", "disabled"],
+    ["bind", "done", null],
+  ])
+  assert.deepEqual(
+    delivered.attemptHistory.map((entry) => [entry.attempt, entry.outcome, entry.failedStage]),
+    [
+      [1, "failed", "bind"],
+      [2, "delivered", null],
+    ],
+  )
+  assert.equal(delivered.attemptHistory[0].error.code, "HANDOFF_FAILED")
+  assert.equal(delivered.attemptHistory[1].error, null)
+  assert.equal(world.runner.runs.filter((command) => command.includes("worktree add")).length, 1)
+})
+
+test("a blocked hold records the blocked attempt without running a stage", () => {
+  const world = makeWorld()
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  agent.refuseHold = true
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  const state = coordinator.state(SOURCE)
+  assert.equal(state.phase, "blocked")
+  assert.equal(state.progress.attempt, 1)
+  assert.equal(state.progress.current, null)
+  assert.equal(state.progress.failedStage, null)
+  assert.equal(state.progress.error.code, "HOLD_UNAVAILABLE")
+  assert.deepEqual(progressStages(state.progress), [
+    ["prepare", "pending", null],
+    ["checkout", "pending", null],
+    ["submodules", "pending", null],
+    ["bind", "pending", null],
+  ])
+  assert.deepEqual(
+    state.attemptHistory.map((entry) => [entry.attempt, entry.outcome, entry.failedStage]),
+    [[1, "blocked", null]],
+  )
+  assert.equal(state.attemptHistory[0].error.code, "HOLD_UNAVAILABLE")
+  const cancelled = coordinator.cancel(SOURCE)
+  assert.equal(cancelled.progress.attempt, 1)
+  assert.equal(cancelled.attemptHistory.length, 1)
+  assert.equal(cancelled.attemptHistory[0].outcome, "blocked")
+  assert.equal(cancelled.progress.error.code, "HOLD_UNAVAILABLE")
+})
+
+test("an aborted delivery records the running bind stage as failed", async () => {
+  const world = makeWorld()
+  const { coordinator } = makeCoordinator(world)
+  const agent = makeAgent(SOURCE, SOURCE_CWD)
+  world.beforePrompt = () => agent.hold.abort()
+  coordinator.arm(SOURCE, "x")
+  send(agent, coordinator, "m1", text("hello"))
+  await waitFor(() => coordinator.state(SOURCE).phase === "aborted", "the abort")
+  const state = coordinator.state(SOURCE)
+  assert.equal(state.error.code, "ABORTED")
+  assert.equal(state.progress.failedStage, "bind")
+  assert.equal(state.progress.error.code, "ABORTED")
+  assert.deepEqual(progressStages(state.progress), [
+    ["prepare", "done", null],
+    ["checkout", "done", null],
+    ["submodules", "skipped", "disabled"],
+    ["bind", "failed", null],
+  ])
+  assert.equal(state.attemptHistory.length, 1)
+  assert.equal(state.attemptHistory[0].outcome, "aborted")
+  assert.equal(state.attemptHistory[0].failedStage, "bind")
+  assert.equal(state.attemptHistory[0].error.code, "ABORTED")
 })

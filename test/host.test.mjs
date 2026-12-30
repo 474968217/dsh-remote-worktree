@@ -15,6 +15,7 @@ import { createFakeRemote } from "./fake-remote.mjs"
 const ROUTE = "/dsh-remote-worktree/handoff"
 const SETTINGS_ROUTE = "/dsh-remote-worktree/settings"
 const CLEANUP_ROUTE = "/dsh-remote-worktree/cleanup"
+const SPACE_ROUTE = "/dsh-remote-worktree/space"
 
 function makeHost(options = {}) {
   const routes = { web: new Map(), fetch: new Map() }
@@ -225,6 +226,16 @@ async function settle(times = 10) {
   }
 }
 
+async function waitFor(predicate, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await predicate()
+    if (value) return value
+    if (Date.now() > deadline) return null
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
 function makeAgent(sessionId, cwd) {
   const agent = {
     session: { id: sessionId, header: { cwd } },
@@ -264,6 +275,13 @@ test("apply registers the gate and both transports", () => {
   const cleanupFetch = host.routes.fetch.get("/api" + CLEANUP_ROUTE)
   assert.equal(cleanupFetch.path, "/api" + CLEANUP_ROUTE)
   assert.deepEqual(cleanupFetch.methods, ["GET"])
+  const spaceWeb = host.routes.web.get(SPACE_ROUTE)
+  assert.equal(spaceWeb.path, SPACE_ROUTE)
+  assert.equal(spaceWeb.kind, "exact")
+  assert.equal(spaceWeb.auth, "required")
+  const spaceFetch = host.routes.fetch.get("/api" + SPACE_ROUTE)
+  assert.equal(spaceFetch.path, "/api" + SPACE_ROUTE)
+  assert.deepEqual(spaceFetch.methods, ["GET"])
   assert.equal(typeof host.listeners.get("agent/inbox/inserted"), "function")
   assert.ok(host.disposers.length >= 3)
 })
@@ -576,7 +594,7 @@ function writeCleanupState(profileDir, records) {
   return file
 }
 
-test("the state read includes the cleanup record and dismiss only forgets locally", async (t) => {
+test("the state read includes the cleanup record and dismiss marks it noticed without deleting it", async (t) => {
   const profileDir = makeProfileDir(t)
   const file = writeCleanupState(profileDir, [
     {
@@ -622,10 +640,16 @@ test("the state read includes the cleanup record and dismiss only forgets locall
   const dismissed = await call(host, "POST", ROUTE, JSON.stringify({ action: "dismiss", sessionId: "s1" }))
   assert.equal(dismissed.status, 200)
   assert.equal(dismissed.body.ok, true)
-  assert.equal(dismissed.body.cleanup, null)
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).records.map((record) => record.sessionId), ["s2"])
+  assert.equal(dismissed.body.cleanup.sessionId, "s1")
+  assert.equal(dismissed.body.cleanup.noticeDismissed, true)
+  const dismissedFile = JSON.parse(fs.readFileSync(file, "utf8"))
+  assert.deepEqual(dismissedFile.records.map((record) => record.sessionId).sort(), ["s1", "s2"])
+  assert.equal(dismissedFile.records.find((record) => record.sessionId === "s1").noticeDismissed, true)
   const after = await call(host, "GET", ROUTE + "?sessionId=s1")
-  assert.equal(after.body.cleanup, null)
+  assert.equal(after.body.cleanup.sessionId, "s1")
+  assert.equal(after.body.cleanup.noticeDismissed, true)
+  const listed = await call(host, "GET", CLEANUP_ROUTE)
+  assert.deepEqual(listed.body.records.map((record) => record.sessionId).sort(), ["s1", "s2"])
 })
 
 test("cleanup without a record answers a blocked synthetic record and dismiss answers", async (t) => {
@@ -654,10 +678,36 @@ test("cleanup without a record answers a blocked synthetic record and dismiss an
   assert.equal(blocked.body.ok, false)
   assert.equal(blocked.body.code, "CLEANUP_STATE_UNAVAILABLE")
   assert.equal(blocked.body.cleanup.status, "blocked")
+  const unavailableDismiss = await call(
+    unavailable,
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "dismiss", sessionId: "s1" }),
+  )
+  assert.equal(unavailableDismiss.status, 200)
+  assert.equal(unavailableDismiss.body.ok, false)
+  assert.equal(unavailableDismiss.body.code, "CLEANUP_STATE_UNAVAILABLE")
+  assert.equal(unavailableDismiss.body.cleanup, null)
 })
 
-test("the Connection fetch route answers cleanup dismiss too", async () => {
-  const host = makeHost()
+test("the Connection fetch route answers cleanup dismiss too", async (t) => {
+  const profileDir = makeProfileDir(t)
+  writeCleanupState(profileDir, [
+    {
+      version: 1,
+      sessionId: "s1",
+      repository: "/work/demo",
+      worktreePath: "/work/.dsh-worktrees/demo/123456789abc",
+      branch: "dsh/123456789abc",
+      sourceSessionId: "s0",
+      machineId: "m1",
+      status: "retained",
+      reason: { code: "WORKTREE_DIRTY", message: "The worktree has uncommitted changes." },
+      attempts: 1,
+      updatedAt: 123,
+    },
+  ])
+  const host = makeHost({ profileContext: { dir: profileDir, name: "test" } })
   const answered = await fetchThroughHostBoundary(
     host,
     new Request("http://host/api" + ROUTE, {
@@ -668,7 +718,8 @@ test("the Connection fetch route answers cleanup dismiss too", async () => {
   assert.equal(answered.status, 200)
   const body = await answered.json()
   assert.equal(body.ok, true)
-  assert.equal(body.cleanup, null)
+  assert.equal(body.cleanup.sessionId, "s1")
+  assert.equal(body.cleanup.noticeDismissed, true)
 })
 
 test("the cleanup list route is read-only, authenticated, sorted and registered on both transports", async (t) => {
@@ -756,6 +807,365 @@ test("the cleanup list route is read-only, authenticated, sorted and registered 
   assert.deepEqual(empty.body, { ok: true, records: [] })
   const unavailableHost = await call(makeHost(), "GET", CLEANUP_ROUTE)
   assert.deepEqual(unavailableHost.body, { ok: true, records: [] })
+})
+
+function makeArchivedCleanupRecord(sessionId, workspaceId, updatedAt = 100) {
+  return {
+    version: 1,
+    sessionId,
+    repository: "/work/demo",
+    worktreePath: `/work/demo/.dsh/worktrees/${sessionId}`,
+    branch: `dsh/${sessionId}`,
+    sourceSessionId: "s0",
+    machineId: "m1",
+    status: "retained",
+    reason: { code: "WORKTREE_DIRTY", message: "The worktree has uncommitted changes." },
+    attempts: 1,
+    updatedAt,
+    phase: "archived",
+    archivedAt: updatedAt - 1,
+    remoteState: "present",
+    localState: "unknown",
+    keep: false,
+    sourceWorkspaceId: workspaceId,
+  }
+}
+
+test("the space route reports scoped snapshots behind both Host admission boundaries", async (t) => {
+  const profileDir = makeProfileDir(t)
+  writeCleanupState(profileDir, [
+    makeArchivedCleanupRecord("s-a", "ws-demo", 100),
+    makeArchivedCleanupRecord("s-b", "ws-other", 120),
+  ])
+  const host = makeHost({ profileContext: { dir: profileDir, name: "test" } })
+  const webRoute = host.routes.web.get(SPACE_ROUTE)
+  const handlerCalls = countHandler(webRoute, "handler")
+  const unauthorized = await call(host, "GET", SPACE_ROUTE, undefined, {
+    admission: { kind: "deny", status: 401 },
+  })
+  assert.equal(unauthorized.status, 401)
+  assert.equal(handlerCalls(), 0)
+  const guest = await fetchThroughHostBoundary(
+    host,
+    new Request("http://host/api" + SPACE_ROUTE),
+    { principal: { kind: "guest" } },
+  )
+  assert.equal(guest.status, 403)
+  assert.equal(await guest.text(), "forbidden")
+  const wrongMethod = await call(host, "POST", SPACE_ROUTE, "{}")
+  assert.equal(wrongMethod.status, 405)
+  assert.equal(wrongMethod.body.code, "METHOD_NOT_ALLOWED")
+  const fetchWrite = await fetchThroughHostBoundary(
+    host,
+    new Request("http://host/api" + SPACE_ROUTE, { method: "POST", body: "{}" }),
+  )
+  assert.equal(fetchWrite.status, 404)
+
+  const all = await call(host, "GET", SPACE_ROUTE)
+  assert.equal(all.status, 200)
+  assert.equal(all.body.ok, true)
+  assert.equal(all.body.snapshot.workspaceId, null)
+  assert.equal(all.body.snapshot.quotaEnabled, false)
+  assert.equal(all.body.snapshot.quotaGiB, 0)
+  assert.equal(all.body.snapshot.settingsScope, "default")
+  assert.equal(all.body.snapshot.localQuotaGiB, 0)
+  assert.equal(all.body.snapshot.localQuotaBytes, 0)
+  assert.equal(all.body.snapshot.localQuotaEnabled, false)
+  assert.equal(all.body.snapshot.overLocalQuota, false)
+  assert.deepEqual(all.body.snapshot.records.map((record) => record.sessionId), ["s-a", "s-b"])
+  assert.equal(all.body.snapshot.counts.total, 2)
+
+  const filtered = await call(host, "GET", SPACE_ROUTE + "?workspaceId=ws-demo")
+  assert.equal(filtered.status, 200)
+  assert.equal(filtered.body.ok, true)
+  assert.equal(filtered.body.snapshot.workspaceId, "ws-demo")
+  assert.deepEqual(filtered.body.snapshot.records.map((record) => record.sessionId), ["s-a"])
+  assert.equal(filtered.body.snapshot.counts.total, 1)
+
+  const saved = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    patch: { quotaGiB: 7 },
+  }))
+  assert.equal(saved.status, 200)
+  const scoped = await call(host, "GET", SPACE_ROUTE + "?workspaceId=ws-demo")
+  assert.equal(scoped.status, 200)
+  assert.equal(scoped.body.snapshot.quotaGiB, 7)
+  assert.equal(scoped.body.snapshot.quotaEnabled, true)
+  assert.equal(scoped.body.snapshot.settingsScope, "workspace")
+
+  const invalid = await call(host, "GET", SPACE_ROUTE + "?workspaceId=bad%2Fid")
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.body.code, "SETTINGS_INVALID")
+
+  const fetched = await fetchThroughHostBoundary(host, new Request("http://host/api" + SPACE_ROUTE))
+  assert.equal(fetched.status, 200)
+  assert.equal((await fetched.json()).snapshot.workspaceId, null)
+
+  const noProfile = await call(makeHost(), "GET", SPACE_ROUTE)
+  assert.equal(noProfile.status, 503)
+  assert.equal(noProfile.body.code, "SETTINGS_UNAVAILABLE")
+})
+
+test("the enforce-quota action runs without a session and validates its scope", async (t) => {
+  const profileDir = makeProfileDir(t)
+  const host = makeHost({ profileContext: { dir: profileDir, name: "test" } })
+  const empty = await call(host, "POST", ROUTE, JSON.stringify({ action: "enforce-quota" }))
+  assert.equal(empty.status, 200)
+  assert.equal(empty.body.ok, true)
+  assert.equal(empty.body.result.workspaceId, null)
+  assert.equal(empty.body.result.stoppedReason, "quota-disabled")
+  assert.deepEqual(empty.body.result.removed, [])
+  assert.deepEqual(empty.body.result.retained, [])
+  assert.equal(empty.body.result.snapshot.workspaceId, null)
+  assert.equal(empty.body.result.snapshot.quotaEnabled, false)
+
+  const explicitNull = await call(
+    host,
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "enforce-quota", workspaceId: null }),
+  )
+  assert.equal(explicitNull.status, 200)
+  assert.equal(explicitNull.body.result.workspaceId, null)
+
+  const badType = await call(
+    host,
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "enforce-quota", workspaceId: 7 }),
+  )
+  assert.equal(badType.status, 400)
+  assert.equal(badType.body.code, "SETTINGS_INVALID")
+  const badId = await call(
+    host,
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "enforce-quota", workspaceId: "bad/id" }),
+  )
+  assert.equal(badId.status, 400)
+  assert.equal(badId.body.code, "SETTINGS_INVALID")
+
+  const saved = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "global",
+    patch: { quotaGiB: 1 },
+  }))
+  assert.equal(saved.status, 200)
+  const within = await call(
+    host,
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "enforce-quota", workspaceId: "ws-demo" }),
+  )
+  assert.equal(within.status, 200)
+  assert.equal(within.body.ok, true)
+  assert.equal(within.body.result.workspaceId, "ws-demo")
+  assert.equal(within.body.result.snapshot.workspaceId, "ws-demo")
+  assert.equal(within.body.result.snapshot.quotaGiB, 1)
+  assert.equal(within.body.result.snapshot.quotaEnabled, true)
+  assert.equal(within.body.result.stoppedReason, "within-quota")
+
+  const noProfile = await call(
+    makeHost(),
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "enforce-quota" }),
+  )
+  assert.equal(noProfile.status, 503)
+  assert.equal(noProfile.body.code, "SETTINGS_UNAVAILABLE")
+})
+
+test("the space route reports local mirror quota fields and settings changes trigger enforcement asynchronously", async (t) => {
+  const profileDir = makeProfileDir(t)
+  const mirror = path.join(profileDir, "mirror-s-local")
+  fs.mkdirSync(mirror, { recursive: true })
+  fs.writeFileSync(path.join(mirror, "blob.bin"), "synthetic-mirror-bytes")
+  writeCleanupState(profileDir, [
+    {
+      ...makeArchivedCleanupRecord("s-local", "ws-demo", 100),
+      status: "removed",
+      reason: null,
+      phase: "removed",
+      remoteState: "removed",
+      localState: "present",
+      localMirror: mirror,
+    },
+  ])
+  const host = makeHost({ profileContext: { dir: profileDir, name: "test" } })
+
+  const startup = await waitFor(async () => {
+    const answer = await call(host, "GET", SPACE_ROUTE + "?workspaceId=ws-demo")
+    return answer.body?.snapshot?.localEnforcement?.stoppedReason === "quota-disabled" ? answer : null
+  })
+  assert.ok(startup, "startup local enforcement should settle as quota-disabled")
+  const initial = startup.body.snapshot
+  assert.equal(initial.localQuotaGiB, 0)
+  assert.equal(initial.localQuotaBytes, 0)
+  assert.equal(initial.localQuotaEnabled, false)
+  assert.equal(initial.overLocalQuota, false)
+  assert.equal(initial.localComplete, true)
+  assert.ok(initial.usedLocalBytes > 0)
+  assert.equal(initial.records[0].localBytes, initial.usedLocalBytes)
+  assert.equal(typeof initial.localEnforcement.at, "number")
+  assert.deepEqual(initial.localEnforcement.removed, [])
+  assert.deepEqual(initial.localEnforcement.retained, ["s-local"])
+
+  const saved = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "global",
+    patch: { localMirrorQuotaGiB: 1 },
+  }))
+  assert.equal(saved.status, 200)
+  assert.equal(saved.body.ok, true)
+  assert.equal(saved.body.resolved.settings.localMirrorQuotaGiB, 1)
+  assert.equal(Object.prototype.hasOwnProperty.call(saved.body.resolved, "localEnforcement"), false)
+
+  const enforced = await waitFor(async () => {
+    const answer = await call(host, "GET", SPACE_ROUTE)
+    return answer.body?.snapshot?.localEnforcement?.stoppedReason === "within-quota" ? answer : null
+  })
+  assert.ok(enforced, "saving the local mirror quota should trigger enforcement")
+  assert.equal(enforced.body.snapshot.localQuotaGiB, 1)
+  assert.equal(enforced.body.snapshot.localQuotaBytes, 1024 * 1024 * 1024)
+  assert.equal(enforced.body.snapshot.localQuotaEnabled, true)
+  assert.equal(enforced.body.snapshot.overLocalQuota, false)
+  assert.deepEqual(enforced.body.snapshot.localEnforcement.removed, [])
+  assert.deepEqual(enforced.body.snapshot.localEnforcement.retained, ["s-local"])
+
+  const disabled = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    patch: { localMirrorQuotaGiB: 0 },
+  }))
+  assert.equal(disabled.status, 200)
+  assert.equal(disabled.body.resolved.settings.localMirrorQuotaGiB, 0)
+  assert.equal(disabled.body.resolved.scope, "workspace")
+  const disabledSnapshot = await waitFor(async () => {
+    const answer = await call(host, "GET", SPACE_ROUTE + "?workspaceId=ws-demo")
+    return answer.body?.snapshot?.localEnforcement?.stoppedReason === "quota-disabled" &&
+      answer.body?.snapshot?.localQuotaGiB === 0
+      ? answer
+      : null
+  })
+  assert.ok(disabledSnapshot, "a workspace override of zero should trigger its own pass")
+
+  const cleared = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    clear: ["localMirrorQuotaGiB"],
+  }))
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.body.ok, true)
+  assert.equal(cleared.body.resolved.settings.localMirrorQuotaGiB, 1)
+  assert.equal(cleared.body.resolved.scope, "global")
+  const clearedSnapshot = await waitFor(async () => {
+    const answer = await call(host, "GET", SPACE_ROUTE + "?workspaceId=ws-demo")
+    return answer.body?.snapshot?.localEnforcement?.stoppedReason === "within-quota" &&
+      answer.body?.snapshot?.localQuotaGiB === 1
+      ? answer
+      : null
+  })
+  assert.ok(clearedSnapshot, "clearing the workspace override should trigger its own pass")
+
+  const badGlobal = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    patch: { localMirrorQuotaGiB: 2.5 },
+  }))
+  assert.equal(badGlobal.status, 400)
+  assert.equal(badGlobal.body.code, "SETTINGS_INVALID")
+})
+
+test("the cleanup-local action removes an archived mirror only when every check passes", async (t) => {
+  const profileDir = makeProfileDir(t)
+  const mirror = "/mirror/local"
+  const worktree = "/work/demo/.dsh/worktrees/s-local"
+  const file = writeCleanupState(profileDir, [
+    restoreRecord({
+      sessionId: "s-local",
+      worktreePath: worktree,
+      branch: "dsh/s-local",
+      sourceWorkspaceId: "ws-source",
+      localMirror: mirror,
+      phase: "removed",
+      archivedAt: 1500000000000,
+      remoteState: "removed",
+      localState: "unknown",
+      updatedAt: 1600000000000,
+    }),
+  ])
+  const deleted = []
+  const host = makeHost({
+    profileContext: { dir: profileDir, name: "test" },
+    services: {
+      workspaceRegistry: {
+        archivedSessionIds: new Set(["s-local"]),
+        async list() {
+          return []
+        },
+      },
+      dshRemote: {
+        async listRemoteProjects() {
+          return [{ dir: mirror, remotePath: worktree, machineId: "m1" }]
+        },
+        async deleteRemoteWorkspace(request) {
+          deleted.push(request)
+          return {}
+        },
+      },
+      sessionQuery: {
+        async listSessions() {
+          return []
+        },
+      },
+    },
+  })
+
+  const disabled = await call(host, "POST", ROUTE, JSON.stringify({ action: "cleanup-local", sessionId: "s-local" }))
+  assert.equal(disabled.status, 200)
+  assert.equal(disabled.body.ok, false)
+  assert.equal(disabled.body.code, "LOCAL_MIRROR_CLEANUP_DISABLED")
+  assert.equal(disabled.body.cleanup.sessionId, "s-local")
+  assert.equal(disabled.body.cleanup.localState, "unknown")
+  assert.deepEqual(deleted, [])
+
+  const enabled = await call(
+    host,
+    "POST",
+    SETTINGS_ROUTE,
+    JSON.stringify({ scope: "global", patch: { localMirrorCleanup: true } }),
+  )
+  assert.equal(enabled.status, 200)
+  assert.equal(enabled.body.ok, true)
+
+  const cleaned = await call(host, "POST", ROUTE, JSON.stringify({ action: "cleanup-local", sessionId: "s-local" }))
+  assert.equal(cleaned.status, 200)
+  assert.equal(cleaned.body.ok, true)
+  assert.equal(cleaned.body.cleanup.sessionId, "s-local")
+  assert.equal(cleaned.body.cleanup.localState, "removed")
+  assert.equal(cleaned.body.cleanup.reason, null)
+  assert.deepEqual(deleted, [{ localMirror: mirror, deleteSessions: false, force: false }])
+  const persisted = JSON.parse(fs.readFileSync(file, "utf8")).records.find((record) => record.sessionId === "s-local")
+  assert.equal(persisted.localState, "removed")
+
+  const missing = await call(host, "POST", ROUTE, JSON.stringify({ action: "cleanup-local", sessionId: "s-missing" }))
+  assert.equal(missing.status, 200)
+  assert.equal(missing.body.ok, false)
+  assert.equal(missing.body.code, "CLEANUP_NOT_FOUND")
+  assert.equal(missing.body.cleanup.sessionId, "s-missing")
+
+  const required = await call(host, "POST", ROUTE, JSON.stringify({ action: "cleanup-local" }))
+  assert.equal(required.status, 400)
+  assert.equal(required.body.code, "SESSION_REQUIRED")
+
+  const unavailable = await call(
+    makeHost(),
+    "POST",
+    ROUTE,
+    JSON.stringify({ action: "cleanup-local", sessionId: "s-local" }),
+  )
+  assert.equal(unavailable.status, 200)
+  assert.equal(unavailable.body.ok, false)
+  assert.equal(unavailable.body.code, "CLEANUP_STATE_UNAVAILABLE")
 })
 
 const RESTORE_REPO = "/work/demo"
@@ -1038,7 +1448,16 @@ test("the restore action recreates a removed worktree through the Host route and
   assert.equal(again.body.cleanup.status, "retained")
 })
 
-const DEFAULT_SETTINGS = { executionMode: "auto", sshAlias: "", submodules: false, baseBranch: "" }
+const DEFAULT_SETTINGS = {
+  executionMode: "auto",
+  sshAlias: "",
+  submodules: false,
+  baseBranch: "",
+  archiveCleanup: true,
+  quotaGiB: 0,
+  localMirrorCleanup: false,
+  localMirrorQuotaGiB: 0,
+}
 
 test("the settings route reads defaults, validates updates atomically and keeps a damaged file untouched", async (t) => {
   const profileDir = makeProfileDir(t)
@@ -1048,8 +1467,11 @@ test("the settings route reads defaults, validates updates atomically and keeps 
   const initial = await call(host, "GET", SETTINGS_ROUTE)
   assert.equal(initial.status, 200)
   assert.equal(initial.body.ok, true)
-  assert.deepEqual(initial.body.settings, { version: 1, global: DEFAULT_SETTINGS, workspaces: {} })
-  assert.deepEqual(initial.body.resolved, { settings: DEFAULT_SETTINGS, scope: "default" })
+  assert.deepEqual(initial.body.file, { version: 1, revision: 0, global: DEFAULT_SETTINGS, workspaces: {} })
+  assert.deepEqual(initial.body.defaults, DEFAULT_SETTINGS)
+  assert.deepEqual(initial.body.workspaces, [])
+  assert.equal(initial.body.workspacesAvailable, false)
+  assert.equal(Object.prototype.hasOwnProperty.call(initial.body, "resolved"), false)
   assert.equal(fs.existsSync(file), false)
 
   const rejected = [
@@ -1064,6 +1486,11 @@ test("the settings route reads defaults, validates updates atomically and keeps 
     [JSON.stringify({ scope: "global", patch: { unknown: true } }), 400, "SETTINGS_INVALID"],
     [JSON.stringify({ scope: "global", patch: { submodules: "yes" } }), 400, "SETTINGS_INVALID"],
     [JSON.stringify({ scope: "global", patch: { baseBranch: "bad branch" } }), 400, "SETTINGS_INVALID"],
+    [JSON.stringify({ scope: "global", patch: { localMirrorQuotaGiB: -1 } }), 400, "SETTINGS_INVALID"],
+    [JSON.stringify({ scope: "global", patch: { localMirrorQuotaGiB: 1.5 } }), 400, "SETTINGS_INVALID"],
+    [JSON.stringify({ scope: "global", patch: { localMirrorQuotaGiB: 1048577 } }), 400, "SETTINGS_INVALID"],
+    [JSON.stringify({ scope: "global", patch: { localMirrorQuotaGiB: "5" } }), 400, "SETTINGS_INVALID"],
+    [JSON.stringify({ scope: "global", patch: { localMirrorQuotaGiB: null } }), 400, "SETTINGS_INVALID"],
   ]
   for (const [body, status, code] of rejected) {
     const answer = await call(host, "POST", SETTINGS_ROUTE, body)
@@ -1088,10 +1515,19 @@ test("the settings route reads defaults, validates updates atomically and keeps 
   )
   assert.equal(globalUpdate.status, 200)
   assert.equal(globalUpdate.body.ok, true)
-  const globalSettings = { executionMode: "ssh", sshAlias: "demo-host", submodules: true, baseBranch: "main" }
-  assert.deepEqual(globalUpdate.body.settings, { version: 1, global: globalSettings, workspaces: {} })
+  const globalSettings = {
+    executionMode: "ssh",
+    sshAlias: "demo-host",
+    submodules: true,
+    baseBranch: "main",
+    archiveCleanup: true,
+    quotaGiB: 0,
+    localMirrorCleanup: false,
+    localMirrorQuotaGiB: 0,
+  }
+  assert.deepEqual(globalUpdate.body.file, { version: 1, revision: 1, global: globalSettings, workspaces: {} })
   assert.deepEqual(globalUpdate.body.resolved, { settings: globalSettings, scope: "global" })
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), globalUpdate.body.settings)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), globalUpdate.body.file)
 
   const before = fs.readFileSync(file, "utf8")
   const badPatch = await call(
@@ -1116,13 +1552,23 @@ test("the settings route reads defaults, validates updates atomically and keeps 
   )
   assert.equal(workspaceUpdate.status, 200)
   assert.equal(workspaceUpdate.body.ok, true)
-  assert.deepEqual(workspaceUpdate.body.settings, {
+  assert.deepEqual(workspaceUpdate.body.file, {
     version: 1,
+    revision: 2,
     global: globalSettings,
     workspaces: { "ws-demo": { submodules: false, baseBranch: "release" } },
   })
   assert.deepEqual(workspaceUpdate.body.resolved, {
-    settings: { executionMode: "ssh", sshAlias: "demo-host", submodules: false, baseBranch: "release" },
+    settings: {
+      executionMode: "ssh",
+      sshAlias: "demo-host",
+      submodules: false,
+      baseBranch: "release",
+      archiveCleanup: true,
+      quotaGiB: 0,
+      localMirrorCleanup: false,
+      localMirrorQuotaGiB: 0,
+    },
     scope: "workspace",
   })
 
@@ -1184,6 +1630,254 @@ test("the settings route reads defaults, validates updates atomically and keeps 
   assert.equal(noProfile.body.code, "SETTINGS_UNAVAILABLE")
 })
 
+test("the settings route lists only verifiable workspaces and degrades safely", async (t) => {
+  const profileDir = makeProfileDir(t)
+  const listed = makeHost({
+    profileContext: { dir: profileDir, name: "test" },
+    services: {
+      workspaceRegistry: {
+        list() {
+          return [
+            { id: "ws-demo", title: "Demo project" },
+            { id: "ws-named", name: "Named fallback" },
+            { id: "ws-bare" },
+            { title: "missing id" },
+            { id: "" },
+            null,
+          ]
+        },
+      },
+    },
+  })
+  const available = await call(listed, "GET", SETTINGS_ROUTE)
+  assert.equal(available.status, 200)
+  assert.equal(available.body.ok, true)
+  assert.equal(available.body.workspacesAvailable, true)
+  assert.deepEqual(available.body.workspaces, [
+    { id: "ws-demo", name: "Demo project" },
+    { id: "ws-named", name: "Named fallback" },
+    { id: "ws-bare", name: "ws-bare" },
+  ])
+
+  const throwing = makeHost({
+    profileContext: { dir: makeProfileDir(t), name: "test" },
+    services: {
+      workspaceRegistry: {
+        list() {
+          throw new Error("registry unavailable")
+        },
+      },
+    },
+  })
+  const failed = await call(throwing, "GET", SETTINGS_ROUTE)
+  assert.equal(failed.status, 200)
+  assert.equal(failed.body.ok, true)
+  assert.equal(failed.body.workspacesAvailable, false)
+  assert.deepEqual(failed.body.workspaces, [])
+
+  const nonArray = makeHost({
+    profileContext: { dir: makeProfileDir(t), name: "test" },
+    services: { workspaceRegistry: { list: () => "not a list" } },
+  })
+  const invalid = await call(nonArray, "GET", SETTINGS_ROUTE)
+  assert.equal(invalid.status, 200)
+  assert.equal(invalid.body.workspacesAvailable, false)
+  assert.deepEqual(invalid.body.workspaces, [])
+
+  const missing = makeHost({ profileContext: { dir: makeProfileDir(t), name: "test" } })
+  const absent = await call(missing, "GET", SETTINGS_ROUTE)
+  assert.equal(absent.status, 200)
+  assert.equal(absent.body.workspacesAvailable, false)
+  assert.deepEqual(absent.body.workspaces, [])
+})
+
+test("the settings route clears workspace fields and rejects stale revisions with a conflict", async (t) => {
+  const profileDir = makeProfileDir(t)
+  const host = makeHost({ profileContext: { dir: profileDir, name: "test" } })
+  const file = path.join(profileDir, "dsh-remote-worktree", "settings.json")
+
+  const initial = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "global",
+    patch: { executionMode: "ssh", sshAlias: "demo-host", submodules: true, baseBranch: "main" },
+    expectedRevision: 0,
+  }))
+  assert.equal(initial.status, 200)
+  assert.equal(initial.body.file.revision, 1)
+
+  const workspace = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    patch: { submodules: false, baseBranch: "release", quotaGiB: 5 },
+    expectedRevision: 1,
+  }))
+  assert.equal(workspace.status, 200)
+  assert.equal(workspace.body.file.revision, 2)
+  assert.deepEqual(workspace.body.file.workspaces, {
+    "ws-demo": { submodules: false, baseBranch: "release", quotaGiB: 5 },
+  })
+
+  const cleared = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    clear: ["baseBranch", "quotaGiB"],
+    expectedRevision: 2,
+  }))
+  assert.equal(cleared.status, 200)
+  assert.equal(cleared.body.file.revision, 3)
+  assert.deepEqual(cleared.body.file.workspaces, { "ws-demo": { submodules: false } })
+  assert.equal(cleared.body.resolved.settings.baseBranch, "main")
+  assert.equal(cleared.body.resolved.settings.quotaGiB, 0)
+  assert.equal(cleared.body.resolved.scope, "workspace")
+
+  const beforeConflict = fs.readFileSync(file, "utf8")
+  const staleClear = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    clear: ["submodules"],
+    expectedRevision: 2,
+  }))
+  assert.equal(staleClear.status, 409)
+  assert.equal(staleClear.body.ok, false)
+  assert.equal(staleClear.body.code, "SETTINGS_CONFLICT")
+  assert.equal(fs.readFileSync(file, "utf8"), beforeConflict)
+
+  for (const body of [
+    { scope: "global", patch: { submodules: false }, expectedRevision: 2 },
+    { scope: "workspace", workspaceId: "ws-demo", patch: { quotaGiB: 1 }, expectedRevision: 2 },
+  ]) {
+    const stale = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify(body))
+    assert.equal(stale.status, 409, JSON.stringify(body))
+    assert.equal(stale.body.code, "SETTINGS_CONFLICT")
+    assert.equal(fs.readFileSync(file, "utf8"), beforeConflict)
+  }
+
+  const invalids = [
+    [{ scope: "workspace", workspaceId: "ws-demo", clear: [] }, 400],
+    [{ scope: "workspace", workspaceId: "ws-demo", clear: "submodules" }, 400],
+    [{ scope: "workspace", workspaceId: "ws-demo", clear: ["unknown"] }, 400],
+    [{ scope: "workspace", workspaceId: "ws-demo", clear: ["submodules", 1] }, 400],
+    [{ scope: "global", clear: ["submodules"] }, 400],
+    [{ scope: "workspace", workspaceId: "ws-demo", patch: {}, expectedRevision: "3" }, 400],
+    [{ scope: "workspace", workspaceId: "ws-demo", patch: {}, expectedRevision: -1 }, 400],
+    [{ scope: "workspace", workspaceId: "ws-demo", patch: { submodules: true }, clear: ["submodules"] }, 400],
+  ]
+  for (const [body, status] of invalids) {
+    const answer = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify(body))
+    assert.equal(answer.status, status, JSON.stringify(body))
+    assert.equal(answer.body.ok, false)
+    assert.equal(answer.body.code, "SETTINGS_INVALID")
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), beforeConflict)
+
+  const combined = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    patch: { quotaGiB: 2, baseBranch: "feature" },
+    clear: ["submodules"],
+    expectedRevision: 3,
+  }))
+  assert.equal(combined.status, 200)
+  assert.equal(combined.body.file.revision, 4)
+  assert.deepEqual(combined.body.file.workspaces["ws-demo"], { baseBranch: "feature", quotaGiB: 2 })
+  assert.equal(combined.body.resolved.settings.submodules, true)
+  assert.equal(combined.body.resolved.settings.baseBranch, "feature")
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), combined.body.file)
+
+  const allCleared = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-demo",
+    clear: ["baseBranch", "quotaGiB"],
+    expectedRevision: 4,
+  }))
+  assert.equal(allCleared.status, 200)
+  assert.equal(allCleared.body.file.revision, 5)
+  assert.equal(Object.prototype.hasOwnProperty.call(allCleared.body.file.workspaces, "ws-demo"), false)
+  assert.equal(allCleared.body.resolved.scope, "global")
+
+  const legacy = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "global",
+    patch: { submodules: false },
+  }))
+  assert.equal(legacy.status, 200)
+  assert.equal(legacy.body.ok, true)
+  assert.equal(legacy.body.file.revision, 6)
+})
+
+test("combined workspace changes persist once under conflicts and write failures", async (t) => {
+  const profileDir = makeProfileDir(t)
+  const host = makeHost({ profileContext: { dir: profileDir, name: "test" } })
+  const file = path.join(profileDir, "dsh-remote-worktree", "settings.json")
+  const seed = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "global",
+    patch: { submodules: true, baseBranch: "main" },
+    expectedRevision: 0,
+  }))
+  assert.equal(seed.status, 200)
+  assert.equal(seed.body.file.revision, 1)
+  const created = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-one",
+    patch: { quotaGiB: 5, localMirrorCleanup: true },
+    clear: ["baseBranch"],
+    expectedRevision: 1,
+  }))
+  assert.equal(created.status, 200)
+  assert.equal(created.body.file.revision, 2)
+  assert.deepEqual(created.body.file.workspaces["ws-one"], { quotaGiB: 5, localMirrorCleanup: true })
+  assert.equal(created.body.resolved.settings.baseBranch, "main")
+  const beforeInvalid = fs.readFileSync(file, "utf8")
+  const duplicate = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-one",
+    patch: { quotaGiB: 9 },
+    clear: ["quotaGiB"],
+    expectedRevision: 2,
+  }))
+  assert.equal(duplicate.status, 400)
+  assert.equal(duplicate.body.code, "SETTINGS_INVALID")
+  assert.equal(fs.readFileSync(file, "utf8"), beforeInvalid)
+  const race = await Promise.all([
+    call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+      scope: "workspace",
+      workspaceId: "ws-race",
+      patch: { archiveCleanup: false },
+      clear: ["quotaGiB"],
+      expectedRevision: 2,
+    })),
+    call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+      scope: "workspace",
+      workspaceId: "ws-race",
+      patch: { archiveCleanup: true },
+      clear: ["quotaGiB"],
+      expectedRevision: 2,
+    })),
+  ])
+  const winners = race.filter((answer) => answer.status === 200)
+  const conflicts = race.filter((answer) => answer.status === 409)
+  assert.equal(winners.length, 1)
+  assert.equal(conflicts.length, 1)
+  assert.equal(conflicts[0].body.code, "SETTINGS_CONFLICT")
+  assert.equal(winners[0].body.file.revision, 3)
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), winners[0].body.file)
+  const beforeFailure = await call(host, "GET", SETTINGS_ROUTE)
+  fs.rmSync(file)
+  fs.mkdirSync(file)
+  const failed = await call(host, "POST", SETTINGS_ROUTE, JSON.stringify({
+    scope: "workspace",
+    workspaceId: "ws-failed",
+    patch: { submodules: true },
+    clear: ["baseBranch"],
+    expectedRevision: 3,
+  }))
+  assert.equal(failed.status, 500)
+  assert.equal(failed.body.code, "SETTINGS_WRITE_FAILED")
+  assert.equal(fs.statSync(file).isDirectory(), true)
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ["settings.json"])
+  const afterFailure = await call(host, "GET", SETTINGS_ROUTE)
+  assert.equal(afterFailure.status, 200)
+  assert.deepEqual(afterFailure.body.file, beforeFailure.body.file)
+  assert.equal(afterFailure.body.file.revision, 3)
+})
 test("the settings route sits behind both Host admission boundaries", async () => {
   const host = makeHost()
   const handlerCalls = countHandler(host.routes.web.get(SETTINGS_ROUTE), "handler")
@@ -1400,4 +2094,47 @@ test("the Host entry reads no service property without inject", () => {
   assert.throws(() => host.ctx.dshRemote, /without inject/)
   assert.throws(() => host.ctx.sessionController, /without inject/)
   assert.equal(typeof host.ctx.get("connection").fetch.register, "function")
+})
+
+test("the Host state JSON exposes four-stage progress and attempt history", async () => {
+  const host = makeHost()
+  const idle = await call(host, "GET", ROUTE + "?sessionId=s1")
+  assert.equal(idle.body.state.progress, null)
+  assert.deepEqual(idle.body.state.attemptHistory, [])
+  const armed = await call(host, "POST", ROUTE, JSON.stringify({ action: "arm", sessionId: "s1", name: "x" }))
+  assert.equal(armed.body.state.progress, null)
+  assert.deepEqual(armed.body.state.attemptHistory, [])
+  const agent = makeAgent("s1", "/mirror/demo/src")
+  const message = { id: "m1", content: [{ type: "text", text: "hello" }] }
+  agent.inbox.nextTurn.push(message)
+  host.listeners.get("agent/inbox/inserted")({ agent, message })
+  await settle()
+  const held = await call(host, "GET", ROUTE + "?sessionId=s1")
+  assert.equal(held.body.ok, true)
+  const state = held.body.state
+  assert.equal(state.phase, "failed")
+  assert.equal(state.error.code, "CAPABILITY_MISSING")
+  assert.equal(state.progress.attempt, 1)
+  assert.equal(state.progress.failedStage, "prepare")
+  assert.equal(state.progress.current, null)
+  assert.equal(state.progress.error.code, "CAPABILITY_MISSING")
+  assert.deepEqual(
+    state.progress.stages.map((entry) => [entry.stage, entry.state]),
+    [
+      ["prepare", "failed"],
+      ["checkout", "pending"],
+      ["submodules", "pending"],
+      ["bind", "pending"],
+    ],
+  )
+  assert.equal(typeof state.progress.startedAt, "number")
+  assert.equal(typeof state.progress.updatedAt, "number")
+  assert.ok(state.progress.updatedAt >= state.progress.startedAt)
+  assert.equal(state.attemptHistory.length, 1)
+  const record = state.attemptHistory[0]
+  assert.equal(record.attempt, 1)
+  assert.equal(record.outcome, "failed")
+  assert.equal(record.failedStage, "prepare")
+  assert.equal(record.error.code, "CAPABILITY_MISSING")
+  assert.ok(record.endedAt >= record.startedAt)
 })

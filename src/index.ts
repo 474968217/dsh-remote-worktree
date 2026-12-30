@@ -4,15 +4,32 @@
  */
 import { HandoffCoordinator } from './session.js'
 import { CleanupCoordinator } from './cleanup.js'
-import { SettingsStore } from './config.js'
+import { DEFAULT_WORKTREE_SETTINGS, SettingsStore, parseSettingsPatch } from './config.js'
+import type { ResolvedSettings, WorkspaceSettingsChanges } from './config.js'
+import { SpaceCoordinator } from './space.js'
 import { HandoffFailure } from './remote.js'
+import type { SettingsFile, WorktreeSettingKey } from './types.js'
 import { registerWorktreeTools } from './tools.js'
 
 const ROUTE = '/dsh-remote-worktree/handoff'
 const SETTINGS_ROUTE = '/dsh-remote-worktree/settings'
 const CLEANUP_ROUTE = '/dsh-remote-worktree/cleanup'
+const SPACE_ROUTE = '/dsh-remote-worktree/space'
 const MAX_BODY_BYTES = 64 * 1024
-const ACTIONS = ['state', 'arm', 'disarm', 'retry', 'cancel', 'cleanup', 'restore', 'dismiss', 'keep', 'unkeep']
+const ACTIONS = [
+  'state',
+  'arm',
+  'disarm',
+  'retry',
+  'cancel',
+  'cleanup',
+  'cleanup-local',
+  'restore',
+  'dismiss',
+  'keep',
+  'unkeep',
+  'enforce-quota',
+]
 
 interface Answer {
   readonly status: number
@@ -48,11 +65,13 @@ const BODY_TOO_LARGE: Answer = {
 async function answer(
   coordinator: HandoffCoordinator,
   cleanup: CleanupCoordinator,
+  space: SpaceCoordinator,
   request: Request,
 ): Promise<Answer> {
   let action = ''
   let sessionId = ''
   let name = ''
+  let requestedWorkspaceId: unknown = undefined
   if (request.method === 'GET') {
     action = 'state'
     sessionId = String(new URL(request.url || '/', 'http://localhost').searchParams.get('sessionId') ?? '').trim()
@@ -70,10 +89,26 @@ async function answer(
     action = String(body.action ?? '').trim()
     sessionId = String(body.sessionId ?? '').trim()
     name = String(body.name ?? '')
+    requestedWorkspaceId = body.workspaceId
   } else {
     return failure(405, 'METHOD_NOT_ALLOWED', 'Read the state with GET, or send an action with POST.')
   }
   if (!ACTIONS.includes(action)) return failure(400, 'UNKNOWN_ACTION', `Unknown action "${action}".`)
+  if (action === 'enforce-quota') {
+    let workspaceId: string | null = null
+    if (requestedWorkspaceId !== undefined && requestedWorkspaceId !== null && requestedWorkspaceId !== '') {
+      if (typeof requestedWorkspaceId !== 'string') {
+        return failure(400, 'SETTINGS_INVALID', 'The workspace identity is not usable for workspace settings.')
+      }
+      workspaceId = requestedWorkspaceId
+    }
+    try {
+      const result = await space.enforceQuota(workspaceId)
+      return { status: 200, body: { ok: true, result } }
+    } catch (error) {
+      return spaceFailure(error, 'SPACE_ENFORCE_FAILED')
+    }
+  }
   if (!sessionId) return failure(400, 'SESSION_REQUIRED', 'sessionId is required.')
   // A read always answers; the hold's own outcome lives in the state it returns.
   if (action === 'state') {
@@ -108,14 +143,49 @@ async function answer(
   if (action === 'dismiss') {
     const dismissed = await cleanup.dismiss(sessionId)
     const state = coordinator.state(sessionId)
-    if (dismissed) return { status: 200, body: { ok: true, state, cleanup: null } }
     const record = cleanup.get(sessionId) ?? null
+    if (dismissed) return { status: 200, body: { ok: true, state, cleanup: record } }
     return {
       status: 200,
       body: {
         ok: false,
         code: record?.reason?.code ?? 'CLEANUP_STATE_UNAVAILABLE',
         error: record?.reason?.message ?? 'The cleanup state could not be changed.',
+        state,
+        cleanup: record,
+      },
+    }
+  }
+  if (action === 'cleanup-local') {
+    let record: Awaited<ReturnType<CleanupCoordinator['cleanupLocalMirror']>>
+    try {
+      record = await cleanup.cleanupLocalMirror(sessionId)
+    } catch (error) {
+      const state = coordinator.state(sessionId)
+      return {
+        status: 200,
+        body: {
+          ok: false,
+          code: error instanceof HandoffFailure ? error.code : 'CLEANUP_LOCAL_FAILED',
+          error: error instanceof Error && error.message.length > 0
+            ? error.message
+            : 'The local mirror could not be cleaned up.',
+          state,
+          cleanup: cleanup.get(sessionId) ?? null,
+        },
+      }
+    }
+    const state = coordinator.state(sessionId)
+    const localState = (record as { localState?: unknown }).localState
+    if (localState === 'removed') {
+      return { status: 200, body: { ok: true, state, cleanup: record } }
+    }
+    return {
+      status: 200,
+      body: {
+        ok: false,
+        code: record.reason?.code ?? 'CLEANUP_LOCAL_FAILED',
+        error: record.reason?.message ?? 'The local mirror was left in place.',
         state,
         cleanup: record,
       },
@@ -207,13 +277,105 @@ async function answer(
 function settingsFailure(error: unknown): Answer {
   if (error instanceof HandoffFailure) {
     const status =
-      error.code === 'SETTINGS_INVALID' ? 400 : error.code === 'SETTINGS_UNAVAILABLE' ? 503 : 500
+      error.code === 'SETTINGS_INVALID'
+        ? 400
+        : error.code === 'SETTINGS_CONFLICT'
+          ? 409
+          : error.code === 'SETTINGS_UNAVAILABLE'
+            ? 503
+            : 500
     return failure(status, error.code, error.message)
   }
   return failure(500, 'SETTINGS_REQUEST_FAILED', 'The worktree settings request failed.')
 }
 
-const SETTINGS_FIELDS = ['scope', 'workspaceId', 'patch']
+/** Map a space domain failure to its answer without changing cleanup state beyond the request. */
+function spaceFailure(error: unknown, fallbackCode: string): Answer {
+  if (error instanceof HandoffFailure) {
+    const status =
+      error.code === 'SETTINGS_INVALID' ? 400 : error.code === 'SETTINGS_UNAVAILABLE' ? 503 : 500
+    return failure(status, error.code, error.message)
+  }
+  return failure(500, fallbackCode, 'The worktree space request failed.')
+}
+
+/** Start a best-effort local mirror quota pass without blocking or surfacing errors. */
+function runLocalMirrorQuotaEnforcement(space: SpaceCoordinator, scope: string | null): void {
+  try {
+    const outcome = space.enforceLocalMirrorQuota(scope)
+    if (outcome && typeof (outcome as any).then === 'function') {
+      void Promise.resolve(outcome).catch(() => undefined)
+    }
+  } catch {
+    /* local mirror quota enforcement is best effort and never blocks the caller */
+  }
+}
+
+const SETTINGS_FIELDS = ['scope', 'workspaceId', 'patch', 'clear', 'expectedRevision']
+
+function settingsMutationOptions(body: Record<string, unknown>): { expectedRevision?: number } | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body, 'expectedRevision') || body.expectedRevision === undefined) {
+    return undefined
+  }
+  // SettingsStore validates the revision and reports SETTINGS_INVALID or SETTINGS_CONFLICT.
+  return { expectedRevision: body.expectedRevision as number }
+}
+
+/** Accept a non-empty list of distinct clearable workspace setting field names. */
+function parseClearFields(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null
+  const fields: string[] = []
+  for (const field of value) {
+    if (typeof field !== 'string' || !Object.prototype.hasOwnProperty.call(DEFAULT_WORKTREE_SETTINGS, field)) {
+      return null
+    }
+    if (!fields.includes(field)) fields.push(field)
+  }
+  return fields
+}
+
+/** List workspaces for the settings picker; an unavailable registry degrades to an empty list. */
+function workspaceChoices(ctx: any): { workspaces: Array<{ id: string; name: string }>; available: boolean } {
+  let registry: any
+  try {
+    registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : undefined
+  } catch {
+    registry = undefined
+  }
+  if (!registry || typeof registry.list !== 'function') return { workspaces: [], available: false }
+  let raw: unknown
+  try {
+    raw = registry.list()
+  } catch {
+    return { workspaces: [], available: false }
+  }
+  if (!Array.isArray(raw)) return { workspaces: [], available: false }
+  const workspaces: Array<{ id: string; name: string }> = []
+  for (const item of raw) {
+    const id = typeof item?.id === 'string' ? item.id : ''
+    if (id.length === 0) continue
+    const label =
+      typeof item?.title === 'string' && item.title.length > 0
+        ? item.title
+        : typeof item?.name === 'string' && item.name.length > 0
+          ? item.name
+          : id
+    workspaces.push({ id, name: label })
+  }
+  return { workspaces, available: true }
+}
+
+function settingsPayload(ctx: any, file: SettingsFile, resolved?: ResolvedSettings): Record<string, unknown> {
+  const choices = workspaceChoices(ctx)
+  return {
+    ok: true,
+    file,
+    workspaces: choices.workspaces,
+    workspacesAvailable: choices.available,
+    defaults: DEFAULT_WORKTREE_SETTINGS,
+    ...(resolved !== undefined ? { resolved } : {}),
+  }
+}
 
 /** Read persisted cleanup records; GET only, and no state is changed. */
 async function answerCleanup(cleanup: CleanupCoordinator, request: Request): Promise<Answer> {
@@ -228,15 +390,35 @@ async function answerCleanup(cleanup: CleanupCoordinator, request: Request): Pro
   }
 }
 
-async function answerSettings(settings: SettingsStore, request: Request): Promise<Answer> {
+async function answerSpace(space: SpaceCoordinator, request: Request): Promise<Answer> {
+  if (request.method !== 'GET') {
+    return failure(405, 'METHOD_NOT_ALLOWED', 'Read the space snapshot with GET.')
+  }
+  let workspaceId: string | null = null
+  const queried = new URL(request.url || '/', 'http://localhost').searchParams.get('workspaceId')
+  if (queried !== null && queried.length > 0) workspaceId = queried
+  try {
+    const snapshot = await space.snapshot(workspaceId)
+    return { status: 200, body: { ok: true, snapshot } }
+  } catch (error) {
+    return spaceFailure(error, 'SPACE_SNAPSHOT_FAILED')
+  }
+}
+
+async function answerSettings(
+  settings: SettingsStore,
+  ctx: any,
+  space: SpaceCoordinator,
+  request: Request,
+): Promise<Answer> {
   if (request.method === 'GET') {
     let workspaceId: string | null = null
     const queried = new URL(request.url || '/', 'http://localhost').searchParams.get('workspaceId')
     if (queried !== null && queried.length > 0) workspaceId = queried
     try {
       const file = await settings.read()
-      const resolved = await settings.resolve(workspaceId)
-      return { status: 200, body: { ok: true, settings: file, resolved } }
+      const resolved = workspaceId !== null ? await settings.resolve(workspaceId) : undefined
+      return { status: 200, body: settingsPayload(ctx, file, resolved) }
     } catch (error) {
       return settingsFailure(error)
     }
@@ -263,17 +445,40 @@ async function answerSettings(settings: SettingsStore, request: Request): Promis
   if (scope !== 'global' && scope !== 'workspace') {
     return failure(400, 'SETTINGS_INVALID', 'The settings scope must be "global" or "workspace".')
   }
-  if (!Object.prototype.hasOwnProperty.call(body, 'patch')) {
+  const hasPatch = Object.prototype.hasOwnProperty.call(body, 'patch')
+  const hasClear = Object.prototype.hasOwnProperty.call(body, 'clear') && body.clear !== undefined
+  if (!hasPatch && !hasClear) {
     return failure(400, 'SETTINGS_INVALID', 'The settings patch is required.')
   }
+  let clearFields: string[] | null = null
+  if (hasClear) {
+    if (!Array.isArray(body.clear) || body.clear.length === 0) {
+      return failure(400, 'SETTINGS_INVALID', 'At least one workspace setting field is required.')
+    }
+    clearFields = parseClearFields(body.clear)
+    if (clearFields === null) {
+      return failure(400, 'SETTINGS_INVALID', 'The workspace settings clear request contains an unsupported field.')
+    }
+  }
+  const parsedPatch = hasPatch ? parseSettingsPatch(body.patch) : {}
+  if (parsedPatch === null) {
+    return failure(400, 'SETTINGS_INVALID', 'The settings update contains unsupported or invalid fields.')
+  }
+  const options = settingsMutationOptions(body)
   if (scope === 'global') {
+    if (hasClear) {
+      return failure(400, 'SETTINGS_INVALID', 'Workspace setting fields can only be cleared from a workspace scope.')
+    }
     if (body.workspaceId !== undefined && body.workspaceId !== null && body.workspaceId !== '') {
       return failure(400, 'SETTINGS_INVALID', 'A workspace identity is only accepted for workspace scope.')
     }
     try {
-      const file = await settings.updateGlobal(body.patch as any)
+      const file = await settings.updateGlobal(body.patch as any, options)
       const resolved = await settings.resolve(null)
-      return { status: 200, body: { ok: true, settings: file, resolved } }
+      if (hasPatch && parsedPatch !== null && Object.prototype.hasOwnProperty.call(parsedPatch, 'localMirrorQuotaGiB')) {
+        runLocalMirrorQuotaEnforcement(space, null)
+      }
+      return { status: 200, body: settingsPayload(ctx, file, resolved) }
     } catch (error) {
       return settingsFailure(error)
     }
@@ -283,9 +488,17 @@ async function answerSettings(settings: SettingsStore, request: Request): Promis
     return failure(400, 'SETTINGS_INVALID', 'A workspace identity is required to save workspace settings.')
   }
   try {
-    const file = await settings.updateWorkspace(workspaceId, body.patch as any)
+    const changes: WorkspaceSettingsChanges = {
+      ...(hasPatch && parsedPatch !== null ? { patch: parsedPatch } : {}),
+      ...(hasClear && clearFields !== null ? { clear: clearFields as WorktreeSettingKey[] } : {}),
+    }
+    const touchesLocalQuota =
+      (hasPatch && parsedPatch !== null && Object.prototype.hasOwnProperty.call(parsedPatch, 'localMirrorQuotaGiB')) ||
+      (hasClear && clearFields !== null && clearFields.includes('localMirrorQuotaGiB'))
+    const file = await settings.applyWorkspaceChanges(workspaceId, changes, options)
     const resolved = await settings.resolve(workspaceId)
-    return { status: 200, body: { ok: true, settings: file, resolved } }
+    if (touchesLocalQuota) runLocalMirrorQuotaEnforcement(space, workspaceId)
+    return { status: 200, body: settingsPayload(ctx, file, resolved) }
   } catch (error) {
     return settingsFailure(error)
   }
@@ -448,17 +661,39 @@ async function serveFetchRequest(answerRequest: RequestAnswer, request: any): Pr
 export function apply(ctx: any): void {
   const lifetime = new AbortController()
   const settings = new SettingsStore({ ctx })
-  const coordinator = new HandoffCoordinator({ ctx, lifetime: lifetime.signal, settings })
-  const cleanup = new CleanupCoordinator({ ctx, lifetime: lifetime.signal, settings, handoff: coordinator })
+  let coordinatorRef: HandoffCoordinator | null = null
+  const cleanup = new CleanupCoordinator({
+    ctx,
+    lifetime: lifetime.signal,
+    settings,
+    handoff: { get: (sessionId) => coordinatorRef?.get(sessionId) },
+  })
+  const coordinator = new HandoffCoordinator({ ctx, lifetime: lifetime.signal, settings, cleanup })
+  coordinatorRef = coordinator
+  const space = new SpaceCoordinator({ ctx, settings, cleanup, lifetime: lifetime.signal })
+  cleanup.setQuotaEnforcer((workspaceId) => space.enforceQuota(workspaceId))
+  cleanup.setLocalMirrorQuotaEnforcer((scope) => space.enforceLocalMirrorQuota(scope))
+  void cleanup.ready
+    .then(() => cleanup.list())
+    .then((records) => {
+      const scopes = new Set<string | null>([null])
+      for (const record of records) {
+        const scope = typeof record.sourceWorkspaceId === 'string' ? record.sourceWorkspaceId.trim() : ''
+        if (scope.length > 0) scopes.add(scope)
+      }
+      for (const scope of scopes) runLocalMirrorQuotaEnforcement(space, scope)
+    })
+    .catch(() => undefined)
   ctx.effect(() => () => lifetime.abort(), 'remote-worktree: stop holds')
   ctx.on('agent/inbox/inserted', (payload: any) => {
     coordinator.capture(payload?.agent, payload?.message)
   })
 
   const routes: ReadonlyArray<readonly [string, RequestAnswer, readonly string[]]> = [
-    [ROUTE, (request) => answer(coordinator, cleanup, request), ['GET', 'POST']],
-    [SETTINGS_ROUTE, (request) => answerSettings(settings, request), ['GET', 'POST']],
+    [ROUTE, (request) => answer(coordinator, cleanup, space, request), ['GET', 'POST']],
+    [SETTINGS_ROUTE, (request) => answerSettings(settings, ctx, space, request), ['GET', 'POST']],
     [CLEANUP_ROUTE, (request) => answerCleanup(cleanup, request), ['GET']],
+    [SPACE_ROUTE, (request) => answerSpace(space, request), ['GET']],
   ]
 
   ctx.inject(['webServer'], (inner: any) => {

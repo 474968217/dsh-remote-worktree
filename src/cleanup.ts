@@ -24,10 +24,31 @@ import {
   type RestoreOutcome,
 } from './remote.js'
 import { workspaceIdOfSession } from './config.js'
-import type { SettingsStore } from './config.js'
+import type { ResolvedSettings, SettingsStore } from './config.js'
 import { createExecutionRunner, normalizeExecutionRef, resolveExecution } from './execution.js'
 import { createSshRunner, probeSshHost } from './ssh.js'
-import type { CleanupRecord, CleanupStatus, ExecutionRef, HandoffState, ProviderKind } from './types.js'
+import type {
+  CleanupPhase,
+  CleanupRecord,
+  CleanupStatus,
+  CleanupTargetState,
+  ExecutionRef,
+  HandoffState,
+  ProviderKind,
+} from './types.js'
+
+export interface RegisterWorktreeInput {
+  readonly sessionId: string
+  readonly repository: string
+  readonly worktreePath: string
+  readonly branch: string
+  readonly sourceSessionId: string
+  readonly machineId: string | null
+  readonly execution?: ExecutionRef
+  readonly provider?: ProviderKind
+  readonly localMirror?: string | null
+  readonly sourceWorkspaceId?: string | null
+}
 
 export interface CleanupCoordinatorOptions {
   readonly ctx: any
@@ -51,6 +72,8 @@ const STATE_VERSION = 1
 const STATE_DIR = 'dsh-remote-worktree'
 const STATE_FILE = 'cleanup.json'
 const STATUSES: readonly CleanupStatus[] = ['pending', 'retained', 'removed', 'blocked']
+const PHASES: readonly CleanupPhase[] = ['active', 'archived', 'restoring', 'removed']
+const TARGET_STATES: readonly CleanupTargetState[] = ['present', 'removed', 'unknown', 'not-applicable']
 const UNAVAILABLE_MESSAGE = 'The cleanup state cannot be persisted in the profile; the remote worktree was left in place.'
 const CANCELLED_MESSAGE = 'The Session was unarchived before cleanup finished; the worktree was left in place.'
 const IN_USE_MESSAGE = 'A live Session still uses the worktree; the worktree was left in place.'
@@ -60,6 +83,23 @@ const EXECUTION_UNAVAILABLE_MESSAGE = 'The execution provider could not be resol
 const INVALID_EXECUTION_MESSAGE = 'The recorded execution reference is damaged or unsupported; the worktree was left in place.'
 const RESTORED_MESSAGE =
   'The remote worktree was restored from its recorded ownership records and is retained; run cleanup again to remove it later.'
+const SESSION_ACTIVE_MESSAGE = 'The Session is still active; cleanup is only allowed after it is archived.'
+const ARCHIVE_CLEANUP_DISABLED_MESSAGE =
+  'Automatic archive cleanup is disabled in the settings; the worktree was left in place.'
+const LOCAL_MIRROR_CLEANUP_DISABLED_MESSAGE =
+  'Local mirror cleanup is disabled in the settings; the mirror was left in place.'
+const LOCAL_MIRROR_IN_USE_MESSAGE =
+  'The local mirror is still registered or referenced by a Session, terminal or subagent; the mirror was left in place.'
+const LOCAL_MIRROR_MISSING_MESSAGE =
+  'The cleanup record identifies no local mirror; the mirror was left in place.'
+const LOCAL_MIRROR_UNMATCHED_MESSAGE =
+  'The local mirror does not match exactly one recorded remote workspace binding; the mirror was left in place.'
+const LOCAL_MIRROR_CLEANUP_FAILED_MESSAGE =
+  'The local mirror could not be deleted; the mirror was left in place.'
+const LOCAL_MIRROR_QUOTA_DISABLED_MESSAGE =
+  'Automatic local mirror cleanup is disabled by the effective local mirror quota; the mirror was left in place.'
+const SETTINGS_UNAVAILABLE_MESSAGE =
+  'The worktree settings are unavailable; the worktree was left in place.'
 
 function isObject(value: unknown): value is Record<string, any> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -93,6 +133,53 @@ function keptReason(): CleanupReason {
 
 function restoredReason(): CleanupReason {
   return { code: 'WORKTREE_RESTORED', message: RESTORED_MESSAGE }
+}
+
+function sessionActiveReason(): CleanupReason {
+  return { code: 'CLEANUP_SESSION_ACTIVE', message: SESSION_ACTIVE_MESSAGE }
+}
+
+function archiveCleanupDisabledReason(): CleanupReason {
+  return { code: 'ARCHIVE_CLEANUP_DISABLED', message: ARCHIVE_CLEANUP_DISABLED_MESSAGE }
+}
+
+function localMirrorDisabledReason(): CleanupReason {
+  return { code: 'LOCAL_MIRROR_CLEANUP_DISABLED', message: LOCAL_MIRROR_CLEANUP_DISABLED_MESSAGE }
+}
+
+function localMirrorQuotaDisabledReason(): CleanupReason {
+  return { code: 'LOCAL_MIRROR_QUOTA_DISABLED', message: LOCAL_MIRROR_QUOTA_DISABLED_MESSAGE }
+}
+
+function localMirrorInUseReason(message: string = LOCAL_MIRROR_IN_USE_MESSAGE): CleanupReason {
+  return { code: 'LOCAL_MIRROR_IN_USE', message }
+}
+
+function mirrorUnavailableReason(message: string = LOCAL_MIRROR_UNMATCHED_MESSAGE): CleanupReason {
+  return { code: 'CLEANUP_MIRROR_UNAVAILABLE', message }
+}
+
+function normalizedMachineId(value: unknown): string {
+  return value == null ? '' : String(value).trim()
+}
+
+function hasBlankWorktreeIdentity(record: Pick<CleanupRecord, 'repository' | 'worktreePath' | 'branch' | 'sourceSessionId'>): boolean {
+  return (
+    record.repository.trim().length === 0 &&
+    record.worktreePath.trim().length === 0 &&
+    record.branch.trim().length === 0 &&
+    record.sourceSessionId.trim().length === 0
+  )
+}
+
+/** A blank record identifies no worktree target; never let it count toward remote/local space. */
+function normalizeBlankTargetStates(record: CleanupRecord): CleanupRecord {
+  if (!hasBlankWorktreeIdentity(record)) return record
+  return {
+    ...record,
+    remoteState: record.remoteState === 'removed' ? 'removed' : 'not-applicable',
+    localState: record.localState === 'removed' ? 'removed' : 'not-applicable',
+  }
 }
 
 /** Validate the persisted envelope; a damaged or unknown state is refused, never overwritten. */
@@ -130,8 +217,53 @@ function validateEnvelope(value: unknown): CleanupRecord[] | null {
       if (provider === 'ssh' && execution === undefined) return null
     }
     if (raw.keep !== undefined && typeof raw.keep !== 'boolean') return null
+    let phase: CleanupPhase | undefined
+    if (raw.phase !== undefined) {
+      if (typeof raw.phase !== 'string' || !PHASES.includes(raw.phase as CleanupPhase)) return null
+      phase = raw.phase as CleanupPhase
+    }
+    let archivedAt: number | undefined
+    if (raw.archivedAt !== undefined) {
+      if (typeof raw.archivedAt !== 'number' || !Number.isFinite(raw.archivedAt)) return null
+      archivedAt = raw.archivedAt
+    }
+    let sourceWorkspaceId: string | null | undefined
+    if (raw.sourceWorkspaceId !== undefined) {
+      if (raw.sourceWorkspaceId !== null && typeof raw.sourceWorkspaceId !== 'string') return null
+      sourceWorkspaceId = raw.sourceWorkspaceId
+    }
+    let localMirror: string | null | undefined
+    if (raw.localMirror !== undefined) {
+      if (raw.localMirror !== null && typeof raw.localMirror !== 'string') return null
+      localMirror = raw.localMirror
+    }
+    let remoteState: CleanupTargetState | undefined
+    if (raw.remoteState !== undefined) {
+      if (typeof raw.remoteState !== 'string' || !TARGET_STATES.includes(raw.remoteState as CleanupTargetState)) {
+        return null
+      }
+      remoteState = raw.remoteState as CleanupTargetState
+    }
+    let localState: CleanupTargetState | undefined
+    if (raw.localState !== undefined) {
+      if (typeof raw.localState !== 'string' || !TARGET_STATES.includes(raw.localState as CleanupTargetState)) {
+        return null
+      }
+      localState = raw.localState as CleanupTargetState
+    }
+    let createdAt: number | undefined
+    if (raw.createdAt !== undefined) {
+      if (typeof raw.createdAt !== 'number' || !Number.isFinite(raw.createdAt)) return null
+      createdAt = raw.createdAt
+    }
+    let lastCheckedAt: number | undefined
+    if (raw.lastCheckedAt !== undefined) {
+      if (typeof raw.lastCheckedAt !== 'number' || !Number.isFinite(raw.lastCheckedAt)) return null
+      lastCheckedAt = raw.lastCheckedAt
+    }
+    if (raw.noticeDismissed !== undefined && typeof raw.noticeDismissed !== 'boolean') return null
     seen.add(sessionId)
-    records.push({
+    records.push(normalizeBlankTargetStates({
       version: STATE_VERSION,
       sessionId,
       repository: raw.repository,
@@ -149,7 +281,16 @@ function validateEnvelope(value: unknown): CleanupRecord[] | null {
           : { provider }
         : { execution, provider: provider ?? execution.provider }),
       ...(raw.keep === undefined ? {} : { keep: raw.keep as boolean }),
-    })
+      ...(phase === undefined ? {} : { phase }),
+      ...(archivedAt === undefined ? {} : { archivedAt }),
+      ...(sourceWorkspaceId === undefined ? {} : { sourceWorkspaceId }),
+      ...(localMirror === undefined ? {} : { localMirror }),
+      ...(remoteState === undefined ? {} : { remoteState }),
+      ...(localState === undefined ? {} : { localState }),
+      ...(createdAt === undefined ? {} : { createdAt }),
+      ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
+      ...(raw.noticeDismissed === undefined ? {} : { noticeDismissed: raw.noticeDismissed as boolean }),
+    }))
   }
   return records
 }
@@ -318,6 +459,9 @@ export class CleanupCoordinator {
   private closed = false
   private remoteRegistered = false
   private readonly remoteStops = new Set<() => void>()
+  private quotaEnforcer: ((workspaceId: string | null) => unknown) | undefined
+  private localMirrorQuotaEnforcer: ((scope: string | null) => unknown) | undefined
+  private readonly localMirrorQuotaNotifications = new Map<string, Promise<void>>()
   readonly ready: Promise<void>
 
   constructor(options: CleanupCoordinatorOptions) {
@@ -341,12 +485,321 @@ export class CleanupCoordinator {
     return record === undefined ? undefined : cloneRecord(record)
   }
 
+  /**
+   * Register a handed-off worktree whose Session is active. Registration is idempotent per Session;
+   * it records the remote target as present and the local mirror as present when known.
+   */
+  async registerWorktree(input: RegisterWorktreeInput): Promise<CleanupRecord> {
+    await this.ready
+    if (this.unavailable) {
+      throw new HandoffFailure('CLEANUP_STATE_UNAVAILABLE', this.unavailableMessage || UNAVAILABLE_MESSAGE)
+    }
+    if (!isObject(input)) {
+      throw new HandoffFailure('INVALID_IDENTITY', 'The Session identity is required.')
+    }
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+    if (sessionId.length === 0) {
+      throw new HandoffFailure('INVALID_IDENTITY', 'The Session identity is required.')
+    }
+    if (
+      typeof input.repository !== 'string' ||
+      typeof input.worktreePath !== 'string' ||
+      typeof input.branch !== 'string' ||
+      typeof input.sourceSessionId !== 'string' ||
+      input.worktreePath.trim().length === 0 ||
+      input.sourceSessionId.trim().length === 0
+    ) {
+      throw new HandoffFailure(
+        'INVALID_REGISTRATION',
+        'A registered worktree needs verified repository, worktree path, branch and source Session fields.',
+      )
+    }
+    const machineId = input.machineId === undefined ? null : input.machineId
+    if (machineId !== null && typeof machineId !== 'string') {
+      throw new HandoffFailure('INVALID_REGISTRATION', 'The remote machine identity must be a string or null.')
+    }
+    const localMirror = input.localMirror === undefined ? null : input.localMirror
+    if (localMirror !== null && typeof localMirror !== 'string') {
+      throw new HandoffFailure('INVALID_REGISTRATION', 'The local mirror must be a string or null.')
+    }
+    const sourceWorkspaceId = input.sourceWorkspaceId === undefined ? undefined : input.sourceWorkspaceId
+    if (sourceWorkspaceId !== undefined && sourceWorkspaceId !== null && typeof sourceWorkspaceId !== 'string') {
+      throw new HandoffFailure('INVALID_REGISTRATION', 'The source workspace identity must be a string or null.')
+    }
+    let execution: ExecutionRef | undefined
+    if (input.execution !== undefined) {
+      const normalized = normalizeExecutionRef(input.execution)
+      if (normalized === null) {
+        throw new HandoffFailure('EXECUTION_REF_INVALID', INVALID_EXECUTION_MESSAGE)
+      }
+      execution = normalized
+    }
+    let provider: ProviderKind | undefined
+    if (input.provider !== undefined) {
+      if (input.provider !== 'dsh-remote' && input.provider !== 'ssh') {
+        throw new HandoffFailure('EXECUTION_REF_INVALID', INVALID_EXECUTION_MESSAGE)
+      }
+      provider = input.provider
+      if (execution !== undefined && execution.provider !== provider) {
+        throw new HandoffFailure('EXECUTION_REF_INVALID', INVALID_EXECUTION_MESSAGE)
+      }
+      if (provider === 'ssh' && execution === undefined) {
+        throw new HandoffFailure('EXECUTION_REF_INVALID', INVALID_EXECUTION_MESSAGE)
+      }
+    }
+    const existing = this.records.get(sessionId)
+    if (existing && (existing.status === 'removed' || existing.phase === 'removed')) {
+      throw new HandoffFailure(
+        'CLEANUP_REMOVED',
+        'The worktree was already removed and cannot be registered as active again.',
+      )
+    }
+    const now = this.now()
+    const mirrorKnown = typeof localMirror === 'string' && localMirror.trim().length > 0
+    if (!existing) {
+      const localState: CleanupTargetState = mirrorKnown ? 'present' : 'unknown'
+      const resolvedWorkspace =
+        sourceWorkspaceId !== undefined
+          ? sourceWorkspaceId
+          : workspaceIdOfSession(this.ctx, sessionId)
+      const record: CleanupRecord = {
+        version: STATE_VERSION,
+        sessionId,
+        repository: input.repository,
+        worktreePath: input.worktreePath,
+        branch: input.branch,
+        sourceSessionId: input.sourceSessionId,
+        machineId,
+        status: 'pending',
+        reason: null,
+        attempts: 0,
+        updatedAt: now,
+        ...(execution === undefined
+          ? provider === undefined
+            ? {}
+            : { provider }
+          : { execution: cloneExecution(execution), provider: provider ?? execution.provider }),
+        phase: 'active',
+        sourceWorkspaceId: resolvedWorkspace,
+        localMirror,
+        remoteState: 'present',
+        localState,
+        createdAt: now,
+        lastCheckedAt: now,
+      }
+      this.records.set(sessionId, record)
+      try {
+        await this.save()
+      } catch (error) {
+        this.records.delete(sessionId)
+        const message =
+          error instanceof HandoffFailure && error.message.length > 0
+            ? error.message
+            : this.unavailableMessage || UNAVAILABLE_MESSAGE
+        this.markUnavailable(message)
+        throw new HandoffFailure('CLEANUP_STATE_UNAVAILABLE', message)
+      }
+      return cloneRecord(record)
+    }
+    const resolvedWorkspace =
+      sourceWorkspaceId !== undefined
+        ? sourceWorkspaceId
+        : existing.sourceWorkspaceId ?? workspaceIdOfSession(this.ctx, sessionId)
+    const nextMirror = localMirror !== null ? localMirror : existing.localMirror ?? null
+    const nextMirrorKnown = typeof nextMirror === 'string' && nextMirror.trim().length > 0
+    const localState: CleanupTargetState = nextMirrorKnown
+      ? 'present'
+      : existing.localState === 'removed' || existing.localState === 'present'
+        ? existing.localState
+        : 'unknown'
+    const nextExecution = execution ?? existing.execution
+    const nextProvider =
+      provider ?? (execution !== undefined ? execution.provider : existing.provider)
+    let updated: CleanupRecord = {
+      ...existing,
+      repository: input.repository,
+      worktreePath: input.worktreePath,
+      branch: input.branch,
+      sourceSessionId: input.sourceSessionId,
+      machineId,
+      phase: 'active',
+      sourceWorkspaceId: resolvedWorkspace,
+      localMirror: nextMirror,
+      remoteState: existing.remoteState === 'removed' ? 'present' : existing.remoteState ?? 'present',
+      localState,
+      createdAt: existing.createdAt ?? now,
+      lastCheckedAt: now,
+      updatedAt: existing.updatedAt,
+      ...(nextExecution === undefined
+        ? nextProvider === undefined
+          ? {}
+          : { provider: nextProvider }
+        : { execution: cloneExecution(nextExecution), provider: nextProvider ?? nextExecution.provider }),
+    }
+    const comparable = (value: CleanupRecord): string =>
+      JSON.stringify({ ...value, updatedAt: 0, lastCheckedAt: 0 })
+    if (comparable(updated) === comparable(existing)) return cloneRecord(existing)
+    updated = { ...updated, updatedAt: now }
+    this.records.set(sessionId, updated)
+    try {
+      await this.save()
+    } catch (error) {
+      this.records.set(sessionId, existing)
+      const message =
+        error instanceof HandoffFailure && error.message.length > 0
+          ? error.message
+          : this.unavailableMessage || UNAVAILABLE_MESSAGE
+      this.markUnavailable(message)
+      throw new HandoffFailure('CLEANUP_STATE_UNAVAILABLE', message)
+    }
+    return cloneRecord(updated)
+  }
+
+  /** Install the quota enforcement callback run after archive attempts finish. Errors never block cleanup. */
+  setQuotaEnforcer(enforcer: ((workspaceId: string | null) => unknown) | undefined | null): void {
+    this.quotaEnforcer = typeof enforcer === 'function' ? enforcer : undefined
+  }
+
+  /** Install the local mirror quota enforcement callback; errors never block cleanup. */
+  setLocalMirrorQuotaEnforcer(enforcer: ((scope: string | null) => unknown) | undefined | null): void {
+    this.localMirrorQuotaEnforcer = typeof enforcer === 'function' ? enforcer : undefined
+  }
+
   /** All persisted records, newest first; read-only clones for the cleanup list route. */
   async list(): Promise<CleanupRecord[]> {
     await this.ready
     return Array.from(this.records.values())
       .map(cloneRecord)
       .sort((left, right) => right.updatedAt - left.updatedAt)
+  }
+
+  /**
+   * Explicitly delete the local dsh-remote mirror of a removed archived worktree when every
+   * precondition holds. Failures leave the record removed and the mirror untouched, reporting why.
+   */
+  async cleanupLocalMirror(sessionIdInput: string, options?: { auto?: boolean }): Promise<CleanupRecord> {
+    const sessionId = String(sessionIdInput ?? '').trim()
+    const auto = options?.auto === true
+    await this.ready
+    if (sessionId.length === 0) {
+      throw new HandoffFailure('INVALID_IDENTITY', 'The Session identity is required.')
+    }
+    for (;;) {
+      const active = this.attempts.get(sessionId)
+      if (!active) break
+      await active.done
+    }
+    const holder: { result?: CleanupRecord; failure?: unknown; failed: boolean } = { failed: false }
+    const attempt = this.startAttempt(sessionId, async () => {
+      try {
+        holder.result = await this.cleanupLocalMirrorLocked(sessionId, auto)
+      } catch (error) {
+        holder.failed = true
+        holder.failure = error
+        throw error
+      }
+    })
+    await attempt.done
+    if (holder.failed) throw holder.failure
+    return holder.result as CleanupRecord
+  }
+
+  private async cleanupLocalMirrorLocked(sessionId: string, auto: boolean): Promise<CleanupRecord> {
+    const existing = this.records.get(sessionId)
+    if (this.unavailable) {
+      if (existing) return cloneRecord(existing)
+      return this.syntheticRecord(sessionId, 'blocked', {
+        code: 'CLEANUP_STATE_UNAVAILABLE',
+        message: this.unavailableMessage || UNAVAILABLE_MESSAGE,
+      })
+    }
+    if (!existing) {
+      return this.syntheticRecord(sessionId, 'blocked', {
+        code: 'CLEANUP_NOT_FOUND',
+        message: 'No cleanup record exists for this Session.',
+      })
+    }
+    if (existing.localState === 'removed') return cloneRecord(existing)
+    const refuse = (reason: CleanupReason): Promise<CleanupRecord> =>
+      this.recordLocalMirrorFailure(sessionId, existing, reason)
+    if (existing.keep === true) return refuse(keptReason())
+    const archived = this.archivedSessionIds()
+    if (archived === null) {
+      return refuse({
+        code: 'CAPABILITY_MISSING',
+        message: 'The Host exposes no archived Session list to verify the local mirror cleanup.',
+      })
+    }
+    if (!archived.has(sessionId)) return refuse(sessionActiveReason())
+    if (existing.phase !== 'removed' || existing.remoteState !== 'removed' || existing.status !== 'removed') {
+      return refuse({
+        code: 'WORKTREE_NOT_REMOVED',
+        message: 'Only a removed worktree with a removed remote target can have its local mirror cleaned.',
+      })
+    }
+    const settingsFailure = await this.resolveLocalMirrorSettings(sessionId, existing, auto)
+    if (settingsFailure !== null) return refuse(settingsFailure)
+    if (typeof existing.localMirror !== 'string' || existing.localMirror.trim().length === 0) {
+      return refuse(mirrorUnavailableReason(LOCAL_MIRROR_MISSING_MESSAGE))
+    }
+    const localMirror = existing.localMirror
+    let mirrorDir: string
+    try {
+      mirrorDir = await this.verifyUniqueLocalMirror(existing, localMirror)
+    } catch (error) {
+      const mapped = mapMirrorFailure(error)
+      return refuse(mapped.code === 'CLEANUP_MIRROR_UNAVAILABLE' ? mapped : mirrorUnavailableReason(mapped.message))
+    }
+    let registered: boolean
+    try {
+      registered = await this.registeredWorkspaceUsesMirror(mirrorDir)
+    } catch (error) {
+      return refuse(mapMirrorFailure(error))
+    }
+    if (registered) return refuse(localMirrorInUseReason())
+    const referenced = await this.otherReferencesUseMirror(sessionId, mirrorDir)
+    if (referenced) return refuse(localMirrorInUseReason(referenced === true ? LOCAL_MIRROR_IN_USE_MESSAGE : referenced))
+    const api = dshRemoteApi(this.ctx)
+    if (typeof api?.deleteRemoteWorkspace !== 'function') {
+      return refuse({
+        code: 'CAPABILITY_MISSING',
+        message: 'The Host exposes no dshRemote local mirror deletion capability.',
+      })
+    }
+    let deletion: any
+    try {
+      deletion = await api.deleteRemoteWorkspace({ localMirror: mirrorDir, deleteSessions: false, force: false })
+    } catch (error) {
+      const text = error instanceof Error && error.message.length > 0 ? error.message : ''
+      return refuse({
+        code: 'LOCAL_MIRROR_CLEANUP_FAILED',
+        message: text || LOCAL_MIRROR_CLEANUP_FAILED_MESSAGE,
+      })
+    }
+    if (deletion !== null && typeof deletion === 'object' && deletion.removedMirror === false) {
+      return refuse({
+        code: 'LOCAL_MIRROR_CLEANUP_FAILED',
+        message: LOCAL_MIRROR_CLEANUP_FAILED_MESSAGE,
+      })
+    }
+    const latest = this.records.get(sessionId) ?? existing
+    if (latest.localState === 'removed') return cloneRecord(latest)
+    const now = this.now()
+    const updated: CleanupRecord = {
+      ...latest,
+      localMirror: mirrorDir,
+      localState: 'removed',
+      reason: null,
+      updatedAt: now,
+      lastCheckedAt: now,
+    }
+    this.records.set(sessionId, updated)
+    try {
+      await this.save()
+    } catch {
+      this.markUnavailable(UNAVAILABLE_MESSAGE)
+    }
+    return cloneRecord(this.records.get(sessionId) ?? updated)
   }
 
   /**
@@ -365,7 +818,10 @@ export class CleanupCoordinator {
       await active.done
     }
     const existing = this.records.get(sessionId)
-    if (existing && existing.status === 'removed') return cloneRecord(existing)
+    if (existing && existing.status === 'removed') {
+      this.notifyLocalMirrorQuotaEnforcer(sessionId)
+      return cloneRecord(existing)
+    }
     if (this.unavailable) {
       if (existing) return cloneRecord(existing)
       return this.syntheticRecord(sessionId, 'blocked', {
@@ -383,11 +839,13 @@ export class CleanupCoordinator {
     if (activeAfterWait) {
       await activeAfterWait.done
       const latest = this.records.get(sessionId)
+      this.notifyLocalMirrorQuotaEnforcer(sessionId)
       return cloneRecord(latest ?? existing)
     }
     const attempt = this.startAttempt(sessionId, (current) => this.manualAttempt(sessionId, current))
     await attempt.done
     const result = this.records.get(sessionId) ?? existing
+    this.notifyLocalMirrorQuotaEnforcer(sessionId)
     return cloneRecord(result)
   }
 
@@ -441,21 +899,17 @@ export class CleanupCoordinator {
     return cloneRecord(this.records.get(sessionId) ?? existing)
   }
 
-  /** Forget one local cleanup record and cancel its in-flight check; no remote command is sent. */
+  /** Hide the cleanup notice for one record without deleting it or cancelling background cleanup. */
   async dismiss(sessionIdInput: string): Promise<boolean> {
     const sessionId = String(sessionIdInput ?? '').trim()
     await this.ready
     if (sessionId.length === 0) return false
-    for (;;) {
-      const active = this.attempts.get(sessionId)
-      if (!active) break
-      active.cancelled = true
-      await active.done
-    }
+    if (this.unavailable) return false
     const existing = this.records.get(sessionId)
     if (!existing) return true
-    if (this.unavailable) return false
-    this.records.delete(sessionId)
+    if (existing.noticeDismissed === true) return true
+    const updated: CleanupRecord = { ...existing, noticeDismissed: true, updatedAt: this.now() }
+    this.records.set(sessionId, updated)
     try {
       await this.save()
     } catch {
@@ -662,6 +1116,14 @@ export class CleanupCoordinator {
 
   private async initialize(): Promise<void> {
     try {
+      await this.initializeState()
+    } finally {
+      this.notifyLocalMirrorQuotaEnforcer()
+    }
+  }
+
+  private async initializeState(): Promise<void> {
+    try {
       const fsSpecifier: string = 'node:fs/promises'
       const pathSpecifier: string = 'node:path'
       this.fsp = await import(fsSpecifier)
@@ -730,6 +1192,7 @@ export class CleanupCoordinator {
       for (const record of Array.from(this.records.values())) {
         if (record.status !== 'pending') continue
         if (record.keep === true) continue
+        if (record.phase === 'active') continue
         const active = this.attempts.get(record.sessionId)
         if (active) {
           // Coalesce status/reconnect events that arrive while a check is in flight;
@@ -737,7 +1200,29 @@ export class CleanupCoordinator {
           active.retryRequested = true
           continue
         }
-        this.startAttempt(record.sessionId, (attempt) => this.recordAttempt(record.sessionId, attempt))
+        this.startAttempt(record.sessionId, async (attempt) => {
+          try {
+            const current = this.records.get(record.sessionId) ?? record
+            const archiveSettings = await this.archiveSettingsBlock(record.sessionId, current)
+            if (archiveSettings.block !== null) {
+              const blank = hasBlankWorktreeIdentity(current)
+              await this.finalize(record.sessionId, archiveSettings.block.kind, archiveSettings.block.reason, {
+                phase: current.phase ?? 'archived',
+                archivedAt: current.archivedAt ?? this.now(),
+                remoteState:
+                  current.remoteState ?? (blank ? 'not-applicable' : 'present'),
+                localState:
+                  current.localState ??
+                  (blank ? 'not-applicable' : current.localMirror ? 'present' : 'unknown'),
+              })
+              return
+            }
+            await this.recordAttempt(record.sessionId, attempt)
+          } finally {
+            this.notifyQuotaEnforcer(record.sessionId)
+            this.notifyLocalMirrorQuotaEnforcer(record.sessionId)
+          }
+        })
       }
     } catch {
       /* a failed pending sweep leaves the persisted pending records for the next reconnect */
@@ -779,7 +1264,14 @@ export class CleanupCoordinator {
     try {
       await this.ready
       if (this.closed || this.attempts.has(sessionId)) return
-      this.startAttempt(sessionId, (attempt) => this.archiveAttempt(sessionId, attempt))
+      this.startAttempt(sessionId, async (attempt) => {
+        try {
+          await this.archiveAttempt(sessionId, attempt)
+        } finally {
+          this.notifyQuotaEnforcer(sessionId)
+          this.notifyLocalMirrorQuotaEnforcer(sessionId)
+        }
+      })
     } catch {
       /* the archive listener never fails the archive itself */
     }
@@ -800,13 +1292,19 @@ export class CleanupCoordinator {
       await active.done
     }
     const record = this.records.get(sessionId)
-    if (!record || record.status !== 'pending') return
-    const updated: CleanupRecord = {
+    if (!record || record.status === 'removed') return
+    if (record.status !== 'pending' && record.phase !== 'archived') return
+    const base: CleanupRecord = {
       ...record,
-      status: 'retained',
-      reason: cancelledReason(),
+      ...(record.status === 'pending' ? { status: 'retained' as CleanupStatus, reason: cancelledReason() } : {}),
+      phase: 'active',
+      remoteState: record.remoteState ?? 'present',
+      localState:
+        record.localState ??
+        (typeof record.localMirror === 'string' && record.localMirror.length > 0 ? 'present' : 'unknown'),
       updatedAt: this.now(),
     }
+    const { archivedAt: _archivedAt, ...updated } = base
     this.records.set(sessionId, updated)
     if (this.unavailable) return
     try {
@@ -820,61 +1318,111 @@ export class CleanupCoordinator {
     if (this.closed || attempt.cancelled) return
     const existing = this.records.get(sessionId)
     const freshArchive = existing === undefined
+    const now = this.now()
+    if (existing && existing.status === 'removed') return
     if (existing && existing.keep === true) {
-      if (existing.status === 'pending') {
-        await this.finalize(sessionId, 'retained', keptReason())
-      }
+      const settled =
+        existing.phase === 'archived' &&
+        existing.archivedAt !== undefined &&
+        existing.status === 'retained' &&
+        existing.reason?.code === 'CLEANUP_KEPT'
+      if (settled) return
+      const marked = this.archivedRecord(existing, now)
+      await this.saveUpdated(sessionId, {
+        ...marked,
+        status: 'retained',
+        reason: keptReason(),
+        updatedAt: now,
+      })
       return
     }
-    if (existing && existing.status !== 'pending') return
-    if (existing && existing.status === 'pending' && existing.worktreePath.length > 0) {
+    if (existing && existing.phase !== 'active' && existing.status !== 'pending') return
+    const markedExisting = existing === undefined ? undefined : this.archivedRecord(existing, now)
+    const continuing = existing !== undefined && (existing.status === 'pending' || existing.phase === 'active')
+    const continuingTarget =
+      markedExisting !== undefined && continuing && markedExisting.worktreePath.length > 0
+    let seed: CleanupRecord
+    let target: RemoteTarget | undefined
+    if (continuingTarget) {
+      seed = markedExisting
+    } else {
+      if (attempt.cancelled) return
+      const info = await this.archivedSessionInfo(sessionId, this.lifetime)
+      if (!info.found || info.cwd === null) return
+      if (attempt.cancelled) return
+      try {
+        target = await resolveSourceTarget(this.ctx, info.cwd)
+      } catch (error) {
+        // Without a resolved worktree target this is not a plugin worktree; never persist a blank
+        // record for an arbitrary archived Session.
+        if (error instanceof HandoffFailure && error.code === 'SOURCE_NOT_BOUND') return
+        if (attempt.cancelled) return
+        const current = this.records.get(sessionId) ?? existing
+        if (current === undefined || hasBlankWorktreeIdentity(current)) return
+        const mapped = mapMirrorFailure(error)
+        await this.createBlocked(sessionId, this.archivedRecord(current, now), mapped.code, mapped.message)
+        return
+      }
+      if (attempt.cancelled) return
+      const current = this.records.get(sessionId)
+      if (current && current.status !== 'pending' && current.phase !== 'active') return
+      if (current && current.keep === true) {
+        await this.finalize(sessionId, 'retained', keptReason())
+        return
+      }
+      const targetSeedBase = this.archivedRecord(
+        current ?? existing ?? this.emptyRecord(sessionId, target.remotePath, target.machineId),
+        now,
+      )
+      seed = {
+        ...targetSeedBase,
+        worktreePath: targetSeedBase.worktreePath.length > 0 ? targetSeedBase.worktreePath : target.remotePath,
+        machineId: targetSeedBase.machineId ?? target.machineId,
+        localMirror: targetSeedBase.localMirror ?? target.localMirror,
+        localState: targetSeedBase.localState === 'removed' ? 'removed' : 'present',
+        remoteState: targetSeedBase.remoteState ?? 'present',
+        sourceWorkspaceId: targetSeedBase.sourceWorkspaceId ?? workspaceIdOfSession(this.ctx, sessionId),
+        updatedAt: now,
+      }
+    }
+    const archiveSettings = await this.archiveSettingsBlock(sessionId, seed)
+    const settingsBlock = archiveSettings.block
+    if (settingsBlock !== null) {
+      const next: CleanupRecord =
+        settingsBlock.kind === 'blocked'
+          ? this.blockedRecord(sessionId, seed, settingsBlock.reason.code, settingsBlock.reason.message)
+          : { ...seed, status: 'retained', reason: settingsBlock.reason }
+      const blank = hasBlankWorktreeIdentity(next)
+      await this.saveUpdated(sessionId, {
+        ...next,
+        phase: 'archived',
+        archivedAt: seed.archivedAt ?? now,
+        remoteState: next.remoteState ?? (blank ? 'not-applicable' : 'present'),
+        localState:
+          next.localState ?? (blank ? 'not-applicable' : next.localMirror ? 'present' : 'unknown'),
+        updatedAt: now,
+      })
+      return
+    }
+    if (continuingTarget) {
+      this.records.set(sessionId, {
+        ...seed,
+        status: 'pending',
+        reason: null,
+        updatedAt: now,
+      })
       await this.recordAttempt(sessionId, attempt)
       return
     }
-    const info = await this.archivedSessionInfo(sessionId, this.lifetime)
-    if (!info.found) return
-    if (attempt.cancelled) return
-    if (info.cwd === null) {
-      await this.createBlocked(
-        sessionId,
-        null,
-        'SOURCE_NOT_BOUND',
-        'The archived Session records no working directory, so its worktree was left in place.',
-      )
-      return
-    }
-    let target: RemoteTarget
-    try {
-      target = await resolveSourceTarget(this.ctx, info.cwd)
-    } catch (error) {
-      if (error instanceof HandoffFailure && error.code === 'SOURCE_NOT_BOUND') return
-      if (attempt.cancelled) return
-      const mapped = mapMirrorFailure(error)
-      await this.createBlocked(sessionId, null, mapped.code, mapped.message)
-      return
-    }
-    if (attempt.cancelled) return
-    const current = this.records.get(sessionId)
-    if (current && current.status !== 'pending') return
-    if (current && current.keep === true) {
-      await this.finalize(sessionId, 'retained', keptReason())
-      return
-    }
-    const resolvedExecution = await this.resolveArchiveExecution(sessionId, target)
+    if (target === undefined) return
+    const resolvedExecution = await this.resolveArchiveExecution(sessionId, target, archiveSettings.resolved)
     if (this.closed || attempt.cancelled) return
     if (resolvedExecution.ref === undefined) {
       const reason = resolvedExecution.reason ?? {
         code: 'EXECUTION_UNRESOLVED',
         message: EXECUTION_UNAVAILABLE_MESSAGE,
       }
-      const base = current
-        ? {
-            ...current,
-            worktreePath: current.worktreePath.length > 0 ? current.worktreePath : target.remotePath,
-            machineId: current.machineId ?? target.machineId,
-          }
-        : this.emptyRecord(sessionId, target.remotePath, target.machineId)
-      await this.createBlocked(sessionId, base, reason.code, reason.message)
+      await this.createBlocked(sessionId, seed, reason.code, reason.message)
       return
     }
     if (this.unavailable) {
@@ -882,14 +1430,14 @@ export class CleanupCoordinator {
         sessionId,
         this.blockedRecord(
           sessionId,
-          current ?? this.emptyRecord(sessionId, target.remotePath, target.machineId),
+          seed,
           'CLEANUP_STATE_UNAVAILABLE',
           this.unavailableMessage || UNAVAILABLE_MESSAGE,
         ),
       )
       return
     }
-    const pending = this.pendingRecord(sessionId, current, target, resolvedExecution.ref)
+    const pending = this.pendingRecord(sessionId, seed, target, resolvedExecution.ref)
     this.records.set(sessionId, pending)
     try {
       await this.save()
@@ -937,6 +1485,14 @@ export class CleanupCoordinator {
     if (this.closed) return
     const existing = this.records.get(sessionId)
     if (!existing || existing.status === 'removed') return
+    if (existing.keep === true) {
+      await this.finalize(sessionId, 'retained', keptReason())
+      return
+    }
+    if (existing.phase === 'active') {
+      await this.finalize(sessionId, 'retained', sessionActiveReason())
+      return
+    }
     if (attempt.cancelled) {
       await this.finalize(sessionId, 'retained', cancelledReason())
       return
@@ -1048,7 +1604,7 @@ export class CleanupCoordinator {
     const projects = (Array.isArray(listed) ? listed : []).filter(
       (project: any) => typeof project?.dir === 'string' && project.dir.length > 0,
     )
-    const recordedMachine = record.machineId === null ? '' : String(record.machineId)
+    const recordedMachine = normalizedMachineId(record.machineId)
     if (recordedMachine.length === 0) {
       throw new HandoffFailure(
         'CLEANUP_MIRROR_UNAVAILABLE',
@@ -1057,7 +1613,7 @@ export class CleanupCoordinator {
     }
     const matches = projects.filter((project: any) => {
       if (normalizeRemotePath(String(project.remotePath ?? '')) !== worktreePath) return false
-      const projectMachine = project.machineId == null ? '' : String(project.machineId)
+      const projectMachine = normalizedMachineId(project.machineId)
       return projectMachine.length > 0 && projectMachine === recordedMachine
     })
     if (matches.length === 0) {
@@ -1088,7 +1644,7 @@ export class CleanupCoordinator {
       )
     }
     return {
-      machineId: String(project.machineId),
+      machineId: normalizedMachineId(project.machineId),
       alias,
       host: String(project.host ?? ''),
       port: Number(project.port) || 22,
@@ -1156,8 +1712,8 @@ export class CleanupCoordinator {
         'The remote workspace mirror could not be re-established; the worktree was not restored.',
       )
     }
-    const ensuredMachineId = ensured.machineId == null ? '' : String(ensured.machineId).trim()
-    const targetMachineId = target.machineId == null ? '' : String(target.machineId).trim()
+    const ensuredMachineId = normalizedMachineId(ensured.machineId)
+    const targetMachineId = normalizedMachineId(target.machineId)
     if (ensuredMachineId.length === 0 || targetMachineId.length === 0 || ensuredMachineId !== targetMachineId) {
       throw new HandoffFailure(
         'WORKTREE_MIRROR_MISMATCH',
@@ -1358,7 +1914,14 @@ export class CleanupCoordinator {
           throw new HandoffFailure(reason.code, reason.message)
         }
       }
-      await this.finalize(sessionId, 'retained', restoredReason())
+      await this.finalize(sessionId, 'retained', restoredReason(), {
+        phase: 'active',
+        archivedAt: null,
+        remoteState: 'present',
+        localState: 'present',
+        localMirror: record.localMirror ?? target.localMirror,
+        lastCheckedAt: this.now(),
+      })
     } finally {
       if (runner) {
         try {
@@ -1399,6 +1962,7 @@ export class CleanupCoordinator {
   private async resolveArchiveExecution(
     sessionId: string,
     target: RemoteTarget,
+    preResolved?: ResolvedSettings,
   ): Promise<{ ref?: ExecutionRef; reason?: CleanupReason }> {
     let snapshot: ExecutionRef | undefined
     try {
@@ -1415,8 +1979,10 @@ export class CleanupCoordinator {
     }
     if (!this.settings) return { ref: { provider: 'dsh-remote' } }
     try {
-      const workspaceId = workspaceIdOfSession(this.ctx, sessionId)
-      const resolved = await this.settings.resolve(workspaceId)
+      const resolved =
+        preResolved !== undefined
+          ? preResolved
+          : await this.settings.resolve(workspaceIdOfSession(this.ctx, sessionId))
       const selected = await resolveExecution({
         sourceBoundDshRemote: true,
         settings: resolved.settings,
@@ -1638,19 +2204,55 @@ export class CleanupCoordinator {
     await this.finalize(sessionId, status, { code, message })
   }
 
-  private async finalize(sessionId: string, status: CleanupStatus, reason: CleanupReason | null): Promise<void> {
+  private async finalize(
+    sessionId: string,
+    status: CleanupStatus,
+    reason: CleanupReason | null,
+    options?: {
+      phase?: CleanupPhase
+      archivedAt?: number | null
+      remoteState?: CleanupTargetState
+      localState?: CleanupTargetState
+      localMirror?: string | null
+      lastCheckedAt?: number
+    },
+  ): Promise<void> {
     const current = this.records.get(sessionId)
     if (!current) return
     const keep = status === 'removed' && current.keep === true ? false : current.keep
+    const timestamp = this.now()
+    const hasMirror = typeof current.localMirror === 'string' && current.localMirror.length > 0
+    const phase =
+      options?.phase ?? (status === 'removed' ? 'removed' : current.phase)
+    const remoteState =
+      options?.remoteState ?? (status === 'removed' ? 'removed' : current.remoteState)
+    const localState =
+      options?.localState ??
+      current.localState ??
+      (status === 'removed' || options !== undefined ? (hasMirror ? 'present' : 'unknown') : undefined)
     let record: CleanupRecord = {
       ...current,
       status,
       reason: reason === null ? null : { code: reason.code, message: reason.message },
-      updatedAt: this.now(),
+      updatedAt: timestamp,
       ...(keep === undefined ? {} : { keep }),
+      ...(phase === undefined ? {} : { phase }),
+      ...(remoteState === undefined ? {} : { remoteState }),
+      ...(localState === undefined ? {} : { localState }),
+      ...(options?.localMirror !== undefined ? { localMirror: options.localMirror } : {}),
+      lastCheckedAt: options?.lastCheckedAt ?? timestamp,
+    }
+    if (options?.archivedAt === null) {
+      const { archivedAt: _archivedAt, ...withoutArchivedAt } = record
+      record = withoutArchivedAt
+    } else if (options?.archivedAt !== undefined) {
+      record = { ...record, archivedAt: options.archivedAt }
     }
     this.records.set(sessionId, record)
-    if (this.unavailable) return
+    if (this.unavailable) {
+      if (status === 'removed') this.notifyLocalMirrorQuotaEnforcer(sessionId)
+      return
+    }
     try {
       await this.save()
     } catch {
@@ -1663,6 +2265,7 @@ export class CleanupCoordinator {
         this.records.set(sessionId, record)
       }
     }
+    if (status === 'removed') this.notifyLocalMirrorQuotaEnforcer(sessionId)
   }
 
   private async forget(sessionId: string): Promise<void> {
@@ -1740,6 +2343,17 @@ export class CleanupCoordinator {
   ): CleanupRecord {
     const current = base ?? this.emptyRecord(sessionId, '', null)
     const ref = execution ?? this.executionOf(current) ?? { provider: 'dsh-remote' as const }
+    const nextMirror =
+      target && typeof target.localMirror === 'string' && target.localMirror.length > 0
+        ? target.localMirror
+        : current.localMirror ?? null
+    const hasMirror = typeof nextMirror === 'string' && nextMirror.length > 0
+    const nextLocalState: CleanupTargetState =
+      current.localState === 'removed'
+        ? 'removed'
+        : hasMirror
+          ? 'present'
+          : current.localState ?? 'unknown'
     return {
       ...current,
       version: STATE_VERSION,
@@ -1752,7 +2366,434 @@ export class CleanupCoordinator {
       updatedAt: this.now(),
       execution: cloneExecution(ref),
       provider: ref.provider,
+      localMirror: nextMirror,
+      localState: nextLocalState,
+      remoteState: current.remoteState === 'removed' ? 'removed' : 'present',
+      createdAt: current.createdAt ?? this.now(),
     }
+  }
+
+  private async saveUpdated(sessionId: string, record: CleanupRecord): Promise<void> {
+    this.records.set(sessionId, record)
+    if (this.unavailable) return
+    try {
+      await this.save()
+    } catch {
+      this.markUnavailable(this.unavailableMessage || UNAVAILABLE_MESSAGE)
+    }
+  }
+
+  private archivedRecord(base: CleanupRecord, now: number): CleanupRecord {
+    const archivedAt =
+      base.phase === 'archived' && typeof base.archivedAt === 'number' ? base.archivedAt : now
+    const localMirror = base.localMirror ?? null
+    const hasMirror = typeof localMirror === 'string' && localMirror.length > 0
+    const sourceWorkspaceId = base.sourceWorkspaceId ?? workspaceIdOfSession(this.ctx, base.sessionId)
+    return normalizeBlankTargetStates({
+      ...base,
+      phase: 'archived',
+      archivedAt,
+      sourceWorkspaceId,
+      localMirror,
+      remoteState: base.remoteState ?? 'present',
+      localState: base.localState ?? (hasMirror ? 'present' : 'unknown'),
+      createdAt: base.createdAt ?? now,
+    })
+  }
+
+  private async archiveSettingsBlock(
+    sessionId: string,
+    record: CleanupRecord | undefined,
+  ): Promise<{
+    block: { kind: 'blocked' | 'retained'; reason: CleanupReason } | null
+    resolved?: ResolvedSettings
+  }> {
+    if (this.unavailable) {
+      return {
+        block: {
+          kind: 'blocked',
+          reason: {
+            code: 'CLEANUP_STATE_UNAVAILABLE',
+            message: this.unavailableMessage || UNAVAILABLE_MESSAGE,
+          },
+        },
+      }
+    }
+    if (!this.settings) return { block: null }
+    try {
+      if (this.settings.available === false) {
+        const text = this.settings.unavailableReason
+        return {
+          block: {
+            kind: 'blocked',
+            reason: {
+              code: 'SETTINGS_UNAVAILABLE',
+              message: typeof text === 'string' && text.length > 0 ? text : SETTINGS_UNAVAILABLE_MESSAGE,
+            },
+          },
+        }
+      }
+    } catch {
+      return {
+        block: {
+          kind: 'blocked',
+          reason: { code: 'SETTINGS_UNAVAILABLE', message: SETTINGS_UNAVAILABLE_MESSAGE },
+        },
+      }
+    }
+    const workspaceId =
+      record?.sourceWorkspaceId ?? workspaceIdOfSession(this.ctx, sessionId)
+    try {
+      const resolved = await this.settings.resolve(workspaceId)
+      if (resolved?.settings?.archiveCleanup === false) {
+        return { block: { kind: 'retained', reason: archiveCleanupDisabledReason() }, resolved }
+      }
+      return { block: null, resolved }
+    } catch (error) {
+      if (error instanceof HandoffFailure) {
+        return {
+          block: {
+            kind: 'blocked',
+            reason: {
+              code: error.code,
+              message: error.message.length > 0 ? error.message : SETTINGS_UNAVAILABLE_MESSAGE,
+            },
+          },
+        }
+      }
+      return {
+        block: {
+          kind: 'blocked',
+          reason: { code: 'SETTINGS_UNAVAILABLE', message: SETTINGS_UNAVAILABLE_MESSAGE },
+        },
+      }
+    }
+  }
+
+  private notifyQuotaEnforcer(sessionId: string): void {
+    const enforcer = this.quotaEnforcer
+    if (!enforcer) return
+    const record = this.records.get(sessionId)
+    const explicit =
+      typeof record?.sourceWorkspaceId === 'string' && record.sourceWorkspaceId.trim().length > 0
+        ? record.sourceWorkspaceId.trim()
+        : null
+    const workspaceId = explicit ?? workspaceIdOfSession(this.ctx, sessionId)
+    try {
+      const outcome = enforcer(workspaceId)
+      if (outcome && typeof (outcome as any).then === 'function') {
+        void Promise.resolve(outcome).catch(() => undefined)
+      }
+    } catch {
+      /* quota enforcement is best effort and never blocks the cleanup flow */
+    }
+  }
+
+  /**
+   * Trigger local mirror quota enforcement for the global scope and the recorded source
+   * workspace scope (or every recorded workspace scope when no Session is named). Scopes are
+   * de-duplicated and an in-flight notification for the same scope is not repeated. Errors are
+   * swallowed: enforcement is best effort and never blocks the cleanup flow.
+   */
+  private notifyLocalMirrorQuotaEnforcer(sessionId?: string): void {
+    const enforcer = this.localMirrorQuotaEnforcer
+    if (!enforcer) return
+    const scopes = new Set<string | null>()
+    scopes.add(null)
+    if (sessionId !== undefined) {
+      const record = this.records.get(sessionId)
+      const explicit =
+        typeof record?.sourceWorkspaceId === 'string' && record.sourceWorkspaceId.trim().length > 0
+          ? record.sourceWorkspaceId.trim()
+          : null
+      if (explicit !== null) scopes.add(explicit)
+    } else {
+      for (const record of this.records.values()) {
+        const explicit =
+          typeof record?.sourceWorkspaceId === 'string' && record.sourceWorkspaceId.trim().length > 0
+            ? record.sourceWorkspaceId.trim()
+            : null
+        if (explicit !== null) scopes.add(explicit)
+      }
+    }
+    for (const scope of scopes) {
+      const key = scope === null ? '\u0000global' : `w:${scope}`
+      if (this.localMirrorQuotaNotifications.has(key)) continue
+      let outcome: unknown
+      try {
+        outcome = enforcer(scope)
+      } catch {
+        continue
+      }
+      if (outcome && typeof (outcome as any).then === 'function') {
+        const tracked = Promise.resolve(outcome)
+          .then(() => undefined, () => undefined)
+          .finally(() => {
+            if (this.localMirrorQuotaNotifications.get(key) === tracked) {
+              this.localMirrorQuotaNotifications.delete(key)
+            }
+          })
+        this.localMirrorQuotaNotifications.set(key, tracked)
+      }
+    }
+  }
+
+  private archivedSessionIds(): Set<string> | null {
+    const registry = serviceOf(this.ctx, 'workspaceRegistry')
+    let source: any
+    try {
+      source = registry?.archivedSessionIds
+    } catch {
+      return null
+    }
+    if (!source || typeof source[Symbol.iterator] !== 'function') return null
+    try {
+      const ids = new Set<string>()
+      for (const id of source) {
+        if (typeof id === 'string' && id.length > 0) ids.add(id)
+      }
+      return ids
+    } catch {
+      return null
+    }
+  }
+
+  private async resolveLocalMirrorSettings(
+    sessionId: string,
+    record: CleanupRecord,
+    auto: boolean = false,
+  ): Promise<CleanupReason | null> {
+    if (!this.settings) {
+      if (auto) return localMirrorQuotaDisabledReason()
+      return {
+        code: 'LOCAL_MIRROR_CLEANUP_DISABLED',
+        message: 'Local mirror cleanup is not enabled in the available settings; the mirror was left in place.',
+      }
+    }
+    try {
+      if (this.settings.available === false) {
+        const text = this.settings.unavailableReason
+        return {
+          code: 'SETTINGS_UNAVAILABLE',
+          message: typeof text === 'string' && text.length > 0 ? text : SETTINGS_UNAVAILABLE_MESSAGE,
+        }
+      }
+    } catch {
+      return { code: 'SETTINGS_UNAVAILABLE', message: SETTINGS_UNAVAILABLE_MESSAGE }
+    }
+    const workspaceId =
+      auto && typeof record.sourceWorkspaceId === 'string' && record.sourceWorkspaceId.trim().length > 0
+        ? record.sourceWorkspaceId.trim()
+        : record.sourceWorkspaceId ?? workspaceIdOfSession(this.ctx, sessionId)
+    try {
+      const resolved = await this.settings.resolve(auto ? (typeof record.sourceWorkspaceId === 'string' && record.sourceWorkspaceId.trim().length > 0 ? record.sourceWorkspaceId.trim() : null) : workspaceId)
+      if (!auto) {
+        if (resolved?.settings?.localMirrorCleanup !== true) return localMirrorDisabledReason()
+        return null
+      }
+      const localQuotaGiB = resolved?.settings?.localMirrorQuotaGiB
+      if (typeof localQuotaGiB !== 'number' || !Number.isInteger(localQuotaGiB) || localQuotaGiB <= 0) {
+        return localMirrorQuotaDisabledReason()
+      }
+      return null
+    } catch (error) {
+      if (error instanceof HandoffFailure) {
+        return {
+          code: error.code,
+          message: error.message.length > 0 ? error.message : SETTINGS_UNAVAILABLE_MESSAGE,
+        }
+      }
+      return { code: 'SETTINGS_UNAVAILABLE', message: SETTINGS_UNAVAILABLE_MESSAGE }
+    }
+  }
+
+  private async recordLocalMirrorFailure(
+    sessionId: string,
+    record: CleanupRecord,
+    reason: CleanupReason,
+  ): Promise<CleanupRecord> {
+    const latest = this.records.get(sessionId) ?? record
+    if (latest.localState === 'removed') return cloneRecord(latest)
+    const now = this.now()
+    const updated: CleanupRecord = {
+      ...latest,
+      reason: { code: reason.code, message: reason.message },
+      lastCheckedAt: now,
+      updatedAt: now,
+    }
+    this.records.set(sessionId, updated)
+    if (!this.unavailable) {
+      try {
+        await this.save()
+      } catch {
+        this.markUnavailable(this.unavailableMessage || UNAVAILABLE_MESSAGE)
+      }
+    }
+    return cloneRecord(this.records.get(sessionId) ?? updated)
+  }
+
+  private async verifyUniqueLocalMirror(record: CleanupRecord, localMirror: string): Promise<string> {
+    const api = dshRemoteApi(this.ctx)
+    if (typeof api?.listRemoteProjects !== 'function') {
+      throw new HandoffFailure('CAPABILITY_MISSING', 'The Host exposes no dshRemote service.')
+    }
+    let listed: any
+    try {
+      listed = await api.listRemoteProjects()
+    } catch (error) {
+      const text = error instanceof Error && error.message.length > 0 ? error.message : ''
+      throw new HandoffFailure(
+        'CLEANUP_MIRROR_UNAVAILABLE',
+        text || LOCAL_MIRROR_UNMATCHED_MESSAGE,
+      )
+    }
+    if (!Array.isArray(listed)) {
+      throw new HandoffFailure('CLEANUP_MIRROR_UNAVAILABLE', LOCAL_MIRROR_UNMATCHED_MESSAGE)
+    }
+    const wantedMirror = normalizePath(localMirror)
+    const wantedWorktree = normalizeRemotePath(record.worktreePath)
+    const recordedMachine = normalizedMachineId(record.machineId)
+    const matches = listed.filter((project: any) => {
+      if (typeof project?.dir !== 'string' || project.dir.length === 0) return false
+      if (normalizePath(project.dir).toLowerCase() !== wantedMirror.toLowerCase()) return false
+      if (
+        typeof project.remotePath === 'string' &&
+        project.remotePath.length > 0 &&
+        wantedWorktree.length > 0 &&
+        normalizeRemotePath(project.remotePath) !== wantedWorktree
+      ) {
+        return false
+      }
+      const projectMachine = normalizedMachineId(project.machineId)
+      if (recordedMachine.length > 0 && projectMachine !== recordedMachine) return false
+      return true
+    })
+    if (matches.length !== 1) {
+      throw new HandoffFailure('CLEANUP_MIRROR_UNAVAILABLE', LOCAL_MIRROR_UNMATCHED_MESSAGE)
+    }
+    return normalizePath(String(matches[0].dir))
+  }
+
+  private async registeredWorkspaceUsesMirror(mirror: string): Promise<boolean> {
+    const registry = serviceOf(this.ctx, 'workspaceRegistry')
+    if (typeof registry?.list !== 'function') {
+      throw new HandoffFailure(
+        'CAPABILITY_MISSING',
+        'The Host exposes no workspace registry to verify the local mirror is not registered.',
+      )
+    }
+    let workspaces: any
+    try {
+      workspaces = await registry.list()
+    } catch {
+      throw new HandoffFailure(
+        'CAPABILITY_MISSING',
+        'The workspace registry could not be read; the local mirror was left in place.',
+      )
+    }
+    if (!Array.isArray(workspaces)) {
+      throw new HandoffFailure(
+        'CAPABILITY_MISSING',
+        'The workspace registry returned an unreadable list; the local mirror was left in place.',
+      )
+    }
+    const root = normalizePath(mirror)
+    const environments = registry?.environments
+    for (const workspace of workspaces) {
+      if (!workspace || typeof workspace !== 'object') {
+        throw new HandoffFailure(
+          'CAPABILITY_MISSING',
+          'A registered workspace could not be read; the local mirror was left in place.',
+        )
+      }
+      const candidates: string[] = []
+      for (const key of ['path', 'dir', 'cwd', 'root', 'mainDirectory', 'defaultDirectory']) {
+        const value = (workspace as any)[key]
+        if (typeof value === 'string' && value.length > 0) candidates.push(value)
+      }
+      if (typeof workspace.defaultEnvironmentId === 'string' && typeof environments?.mainDirectory === 'function') {
+        try {
+          const directory = await environments.mainDirectory(workspace.defaultEnvironmentId)
+          if (typeof directory === 'string' && directory.length > 0) candidates.push(directory)
+        } catch {
+          throw new HandoffFailure(
+            'CAPABILITY_MISSING',
+            'A registered workspace directory could not be read; the local mirror was left in place.',
+          )
+        }
+      }
+      for (const candidate of candidates) {
+        if (normalizePath(candidate).toLowerCase() === root.toLowerCase()) return true
+      }
+    }
+    return false
+  }
+
+  /** Returns true when another Session, terminal or subagent references the mirror, a message when unverifiable, else false. */
+  private async otherReferencesUseMirror(sessionId: string, mirror: string): Promise<boolean | string> {
+    const query = serviceOf(this.ctx, 'sessionQuery')
+    if (typeof query?.listSessions !== 'function') {
+      return 'The Host exposes no Session list to verify the local mirror is unreferenced; the mirror was left in place.'
+    }
+    let listed: any
+    try {
+      listed = await query.listSessions(this.lifetime)
+    } catch {
+      return 'The Session list could not be read to verify the local mirror is unreferenced; the mirror was left in place.'
+    }
+    if (!Array.isArray(listed)) {
+      return 'The Session list returned unreadable entries; the local mirror was left in place.'
+    }
+    const root = normalizePath(mirror)
+    for (const entry of listed) {
+      const header = entry?.header
+      if (!header || typeof header.id !== 'string' || header.id.length === 0) {
+        return 'A Session header could not be read to verify the local mirror is unreferenced; the mirror was left in place.'
+      }
+      if (header.id === sessionId) continue
+      const occurrence = await this.occupancyCwd(header, this.lifetime)
+      if (!occurrence.known) {
+        return 'The working directory of a Session could not be verified; the local mirror was left in place.'
+      }
+      if (occurrence.cwd === null) continue
+      if (occurrence.cwd.length === 0) {
+        return 'A Session records an empty working directory; the local mirror was left in place.'
+      }
+      if (withinPath(occurrence.cwd, root)) {
+        return 'Another Session still references the local mirror; the mirror was left in place.'
+      }
+    }
+    for (const serviceName of ['terminals', 'terminalSessions', 'terminal']) {
+      const service = serviceOf(this.ctx, serviceName)
+      if (!service) continue
+      const list = typeof service.list === 'function' ? service.list : typeof service.listSessions === 'function' ? service.listSessions : null
+      if (list === null) continue
+      try {
+        const terminals = await list.call(service)
+        if (!Array.isArray(terminals)) {
+          return 'The terminal list could not be read to verify the local mirror is unreferenced; the mirror was left in place.'
+        }
+        for (const terminal of terminals) {
+          const cwd =
+            typeof terminal?.cwd === 'string'
+              ? terminal.cwd
+              : typeof terminal?.workingDirectory === 'string'
+                ? terminal.workingDirectory
+                : typeof terminal?.header?.cwd === 'string'
+                  ? terminal.header.cwd
+                  : null
+          if (cwd === null) {
+            return 'A terminal working directory could not be read; the local mirror was left in place.'
+          }
+          if (cwd.length > 0 && withinPath(cwd, root)) {
+            return 'A terminal still references the local mirror; the mirror was left in place.'
+          }
+        }
+      } catch {
+        return 'The terminal list could not be read to verify the local mirror is unreferenced; the mirror was left in place.'
+      }
+    }
+    return false
   }
 
   private syntheticRecord(sessionId: string, status: CleanupStatus, reason: CleanupReason): CleanupRecord {

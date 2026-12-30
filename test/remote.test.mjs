@@ -3,6 +3,8 @@ import test from "node:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import crypto from "node:crypto"
+import { spawnSync } from "node:child_process"
 import {
   HandoffFailure,
   OK_MARKER,
@@ -17,6 +19,7 @@ import {
   isUsableAlias,
   loadDeckBridge,
   normalizeRemotePath,
+  operationScript,
   ownershipRecord,
   parseWorktreeList,
   poolConfig,
@@ -25,6 +28,7 @@ import {
   removeRemoteWorktree,
   resolveSourceTarget,
   resolveWorktreeOwnership,
+  sanitizeSubmoduleFailure,
   shq,
   shortSessionId,
   worktreeBaseRecord,
@@ -2382,4 +2386,539 @@ test("ensureRemoteWorktree rejects invalid options before touching the remote ho
     ensureRemoteWorktree(runner, REPO, SESSION, signal, { execution: { provider: "other" } }),
   )
   assert.equal(runner.runs.length, 0)
+})
+test("sanitizeSubmoduleFailure removes credentials and control characters while keeping Git errors", () => {
+  const raw = [
+    "\u001b[31mSubmodule 'sub' (https://user:secret-pass@example.invalid/team/bad.git?token=hidden-token) registered for path 'sub'\u001b[0m\r",
+    "fatal: unable to access 'https://user:secret-pass@example.invalid/team/bad.git?token=hidden-token': Could not resolve host: example.invalid",
+    "Authorization: Bearer top-secret-value",
+    "custom https://example.invalid/path?api_key=abc123&auth=deadbeef&signature=feed#frag",
+    "retry https://example.invalid/repo.git?sig=sig-secret&mode=ro",
+    "password=hunter2 Bearer abc.def.ghi remote user:scp-secret@example.invalid:team/repo.git",
+    "safe\u202eevil",
+    "__RWT_SUBMODULE_DETAIL_END__",
+    "Cloning into '/work/demo/wt/sub'...",
+  ].join("\n")
+  const clean = sanitizeSubmoduleFailure(raw)
+  assert.match(clean, /^Submodule 'sub'/)
+  assert.match(clean, /registered for path 'sub'/)
+  assert.match(clean, /\?token=\[redacted\]\)/)
+  assert.match(clean, /fatal: unable to access/)
+  assert.match(clean, /Could not resolve host: example\.invalid/)
+  assert.match(clean, /Authorization: \[redacted\]/)
+  assert.match(clean, /\?api_key=\[redacted\]&auth=\[redacted\]&signature=\[redacted\]#frag/)
+  assert.match(clean, /\[marker\]/)
+  assert.ok(!clean.includes("secret-pass"))
+  assert.ok(!clean.includes("hidden-token"))
+  assert.ok(!clean.includes("top-secret-value"))
+  assert.ok(!clean.includes("abc123"))
+  assert.ok(!clean.includes("deadbeef"))
+  assert.match(clean, /\?sig=\[redacted\]&mode=ro/)
+  assert.match(clean, /password=\[redacted\] Bearer \[redacted\]/)
+  assert.match(clean, /remote example\.invalid:team\/repo\.git/)
+  assert.match(clean, /safeevil/)
+  assert.ok(!clean.includes("sig-secret"))
+  assert.ok(!clean.includes("hunter2"))
+  assert.ok(!clean.includes("abc.def.ghi"))
+  assert.ok(!clean.includes("scp-secret"))
+  assert.ok(!clean.includes("\u202e"))
+  assert.ok(!clean.includes("user:"))
+  assert.ok(!clean.includes("__RWT_"))
+  assert.ok(!clean.includes("\u001b"))
+  assert.ok(!clean.includes("\r"))
+  assert.ok(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(clean))
+})
+
+test("sanitizeSubmoduleFailure bounds long output while keeping fatal lines", () => {
+  const lines = ["noise ".repeat(200)]
+  for (let index = 0; index < 40; index += 1) lines.push("fatal: failed attempt " + index + " " + "x".repeat(120))
+  lines.push("tail noise")
+  const clean = sanitizeSubmoduleFailure(lines.join("\n"))
+  assert.ok(clean.length <= 4000)
+  assert.ok(clean.endsWith("\n[truncated]"))
+  assert.match(clean, /fatal: failed attempt 0/)
+  assert.ok(!clean.includes("tail noise"))
+})
+
+test("a submodule failure carries a sanitized, bounded Git error detail from the marker frame", async () => {
+  const runner = createFakeRemote({ repo: REPO })
+  const raw = [
+    "Cloning into '/work/demo/.dsh-worktrees/demo/abc/sub'...",
+    "fatal: unable to access 'https://user:secret-pass@example.invalid/team/bad.git?token=hidden-token': Could not resolve host: example.invalid",
+    "Authorization: Bearer top-secret-value",
+    "fatal: kept " + RECORD_MARKERS.created + " and " + RECORD_MARKERS.submoduleFailed,
+    "Failed to clone 'sub'. Retry scheduled",
+    "noise ".repeat(700),
+  ].join("\n")
+  const run = runner.run.bind(runner)
+  runner.run = async (command, signal) => {
+    if (command.includes("submodule update --init --recursive")) {
+      return {
+        ok: true,
+        stdout: RECORD_MARKERS.submoduleFailed + RECORD_MARKERS.submoduleDetail + raw + RECORD_MARKERS.submoduleDetailEnd,
+        stderr: "",
+      }
+    }
+    return run(command, signal)
+  }
+  const error = await failsWith("WORKTREE_SUBMODULE_FAILED", () =>
+    ensureRemoteWorktree(runner, REPO, SESSION, signal, { submodules: true }),
+  )
+  assert.match(error.message, /could not be initialized/)
+  assert.match(error.message, /fatal: unable to access/)
+  assert.match(error.message, /Could not resolve host: example\.invalid/)
+  assert.match(error.message, /Failed to clone 'sub'/)
+  assert.match(error.message, /\[marker\]/)
+  assert.ok(!error.message.includes("secret-pass"))
+  assert.ok(!error.message.includes("hidden-token"))
+  assert.ok(!error.message.includes("user:"))
+  assert.ok(!error.message.includes("top-secret-value"))
+  assert.ok(!error.message.includes("__RWT_"))
+  assert.ok(!error.message.includes("noise noise"))
+  assert.ok(!/[\u001b\r]/.test(error.message))
+  const detail = error.message.slice(error.message.indexOf("\n") + 1)
+  assert.ok(detail.length <= 4000)
+  assert.ok(detail.endsWith("\n[truncated]"))
+  assert.match(detail, /fatal:/)
+  assert.equal(runner.world.records.get(SHORT).created, null)
+})
+
+function submoduleShell() {
+  if (process.platform === "win32") {
+    for (const candidate of ["C:/Program Files/Git/bin/bash.exe", "C:/Program Files/Git/usr/bin/bash.exe"]) {
+      if (fs.existsSync(candidate)) return candidate
+    }
+    return null
+  }
+  const probe = spawnSync("bash", ["-c", "command -v bash"], { encoding: "utf8" })
+  return probe.status === 0 ? "bash" : null
+}
+
+function toShellPath(value) {
+  return value.replace(/\\/g, "/")
+}
+
+function hashDirectory(root) {
+  const hash = crypto.createHash("sha256")
+  const walk = (dir) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile()) {
+        hash.update(path.relative(root, full).replace(/\\/g, "/"))
+        hash.update("\0")
+        hash.update(fs.readFileSync(full))
+        hash.update("\0")
+      }
+    }
+  }
+  walk(root)
+  return hash.digest("hex")
+}
+
+function makeSubmoduleTemp(prefix) {
+  const base = fs.realpathSync.native(os.tmpdir())
+  return fs.realpathSync.native(fs.mkdtempSync(path.join(base, prefix)))
+}
+
+function submoduleEnv(tmp, bash) {
+  const config = path.join(tmp, "gitconfig")
+  fs.writeFileSync(config, "")
+  const env = { ...process.env }
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase().startsWith("GIT_")) delete env[key]
+  }
+  Object.assign(env, {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: toShellPath(config),
+    GIT_TERMINAL_PROMPT: "0",
+    LC_ALL: "C",
+    LANG: "C",
+  })
+  const flockProbe = spawnSync(bash, ["-c", "command -v flock"], { encoding: "utf8", env })
+  if (flockProbe.status !== 0) {
+    const shimDir = path.join(tmp, "bin")
+    fs.mkdirSync(shimDir, { recursive: true })
+    fs.writeFileSync(path.join(shimDir, "flock"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH"
+    env[pathKey] = toShellPath(shimDir) + path.delimiter + (env[pathKey] ?? "")
+  }
+  const git = (args, cwd) => {
+    const result = spawnSync(
+      "git",
+      [
+        "-c", "core.autocrlf=false",
+        "-c", "user.name=Demo",
+        "-c", "user.email=demo@example.org",
+        "-c", "protocol.file.allow=always",
+        ...args,
+      ],
+      { cwd, env, encoding: "utf8", timeout: 30000 },
+    )
+    if (result.status !== 0) {
+      throw new Error("git " + args.join(" ") + " failed: " + (result.stderr || result.stdout || result.error))
+    }
+    return result.stdout.trim()
+  }
+  return { env, git }
+}
+
+function preflightSubmoduleShell(bash, env) {
+  const result = spawnSync(
+    bash,
+    ["-c", "command -v git >/dev/null 2>&1 && command -v cksum >/dev/null 2>&1 && command -v mktemp >/dev/null 2>&1 && command -v dd >/dev/null 2>&1"],
+    { encoding: "utf8", env },
+  )
+  return result.status === 0
+}
+
+function prepareSubmoduleOperation(tmp, repoName, expected) {
+  const session = "session-" + repoName
+  const short = shortSessionId(session)
+  const repo = path.join(tmp, repoName)
+  const worktree = path.join(tmp, repoName + "-worktree")
+  const branch = "dsh/" + short
+  const shellRepo = toShellPath(repo)
+  const shellWorktree = toShellPath(worktree)
+  const container = shellRepo + "/.git/dsh-remote-worktree"
+  const recordDir = container + "/" + short
+  fs.mkdirSync(recordDir, { recursive: true })
+  const payload = JSON.stringify(ownershipRecord(session, shellRepo, shellWorktree, branch))
+  const claimPath = recordDir + "/claim.json"
+  const createdPath = recordDir + "/created.json"
+  const basePath = recordDir + "/base.json"
+  const lockPath = recordDir + "/lock"
+  fs.writeFileSync(claimPath, payload)
+  fs.writeFileSync(lockPath, "")
+  const script = operationScript({
+    repo: shellRepo,
+    worktreePath: shellWorktree,
+    branch,
+    lockPath,
+    claimPath,
+    createdPath,
+    basePath,
+    basePayload: "",
+    baseBranch: "",
+    baseCommit: "",
+    baseFromBranch: false,
+    submodules: true,
+    recordRoot: shellRepo + "/.git",
+    container,
+    payload,
+    nonce: short,
+    expected,
+  })
+  return { repo, worktree, branch, recordDir, createdPath, payload, script }
+}
+
+function runSubmoduleOperation(tmp, bash, env, operation) {
+  const scriptFile = path.join(tmp, "operation-" + operation.branch.split("/").join("-") + ".sh")
+  fs.writeFileSync(scriptFile, operation.script, "utf8")
+  return spawnSync(bash, [toShellPath(scriptFile)], {
+    encoding: "utf8",
+    env,
+    timeout: 120000,
+    maxBuffer: 20 * 1024 * 1024,
+  })
+}
+
+function parseSubmoduleFrame(stdout) {
+  const failedAt = stdout.indexOf(RECORD_MARKERS.submoduleFailed)
+  const startAt = stdout.indexOf(RECORD_MARKERS.submoduleDetail, failedAt >= 0 ? failedAt : 0)
+  const endAt = stdout.lastIndexOf(RECORD_MARKERS.submoduleDetailEnd)
+  if (failedAt < 0 || startAt < 0 || endAt < startAt) return { failed: failedAt >= 0, raw: "" }
+  const begin = startAt + RECORD_MARKERS.submoduleDetail.length
+  return { failed: true, raw: stdout.slice(begin, endAt) }
+}
+
+test("a new worktree reuses an initialized source submodule when its URL is unreachable", (t) => {
+  const bash = submoduleShell()
+  if (bash === null) {
+    t.skip("POSIX bash is unavailable")
+    return
+  }
+  if (spawnSync("git", ["--version"]).status !== 0) {
+    t.skip("git is unavailable")
+    return
+  }
+  const tmp = makeSubmoduleTemp("rwt-submodule-reuse-")
+  try {
+    const { env, git } = submoduleEnv(tmp, bash)
+    if (!preflightSubmoduleShell(bash, env)) {
+      t.skip("POSIX shell tools are unavailable")
+      return
+    }
+    const source = path.join(tmp, "source-sub")
+    fs.mkdirSync(source)
+    git(["init", "-q", "-b", "main"], source)
+    fs.writeFileSync(path.join(source, "hello.txt"), "hello\n")
+    git(["add", "."], source)
+    git(["commit", "-qm", "initial"], source)
+    const main = path.join(tmp, "main")
+    fs.mkdirSync(main)
+    git(["init", "-q", "-b", "main"], main)
+    fs.writeFileSync(path.join(main, "README.md"), "main\n")
+    git(["add", "."], main)
+    git(["commit", "-qm", "initial"], main)
+    git(["remote", "add", "origin", "https://example.invalid/team/main.git"], main)
+    git(["submodule", "add", "-q", toShellPath(source), "sub"], main)
+    git(["commit", "-qm", "add submodule"], main)
+    fs.writeFileSync(
+      path.join(main, ".gitmodules"),
+      ["[submodule \"sub\"]", "\tpath = sub", "\turl = ../reuse.git", ""].join("\n"),
+    )
+    git(["add", ".gitmodules"], main)
+    git(["commit", "-qm", "relative submodule URL"], main)
+    git(["config", "submodule.sub.url", "https://example.invalid/team/config.git"], main)
+    const sourceBefore = {
+      head: git(["rev-parse", "HEAD"], main),
+      status: git(["status", "--porcelain"], main),
+      config: fs.readFileSync(path.join(main, ".git", "config"), "utf8"),
+      gitmodules: fs.readFileSync(path.join(main, ".gitmodules"), "utf8"),
+      subGitDir: hashDirectory(path.join(main, ".git", "modules", "sub")),
+      subHead: git(["rev-parse", "HEAD"], path.join(main, "sub")),
+      subOrigin: git(["config", "remote.origin.url"], path.join(main, "sub")),
+      subContent: fs.readFileSync(path.join(main, "sub", "hello.txt"), "utf8"),
+    }
+    const cksum = spawnSync(bash, ["-c", "cksum < /dev/null"], { encoding: "utf8", env })
+    assert.equal(cksum.status, 0)
+    const operation = prepareSubmoduleOperation(tmp, "main", cksum.stdout.trim())
+    const result = runSubmoduleOperation(tmp, bash, env, operation)
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    const frame = parseSubmoduleFrame(result.stdout)
+    assert.equal(frame.failed, false, result.stdout.slice(0, 1000))
+    assert.ok(result.stdout.includes(RECORD_MARKERS.created), result.stdout.slice(0, 1000))
+    assert.equal(fs.readFileSync(path.join(operation.worktree, "sub", "hello.txt"), "utf8"), "hello\n")
+    assert.equal(git(["config", "remote.origin.url"], path.join(operation.worktree, "sub")), "https://example.invalid/team/reuse.git")
+    assert.equal(git(["status", "--porcelain"], operation.worktree), "")
+    assert.equal(git(["rev-parse", "HEAD"], main), sourceBefore.head)
+    assert.equal(git(["status", "--porcelain"], main), sourceBefore.status)
+    assert.equal(fs.readFileSync(path.join(main, ".git", "config"), "utf8"), sourceBefore.config)
+    assert.equal(fs.readFileSync(path.join(main, ".gitmodules"), "utf8"), sourceBefore.gitmodules)
+    assert.equal(hashDirectory(path.join(main, ".git", "modules", "sub")), sourceBefore.subGitDir)
+    assert.equal(git(["rev-parse", "HEAD"], path.join(main, "sub")), sourceBefore.subHead)
+    assert.equal(git(["config", "remote.origin.url"], path.join(main, "sub")), sourceBefore.subOrigin)
+    assert.equal(fs.readFileSync(path.join(main, "sub", "hello.txt"), "utf8"), sourceBefore.subContent)
+    assert.equal(fs.readFileSync(operation.createdPath, "utf8"), operation.payload)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
+})
+
+function stageEvents() {
+  const events = []
+  return {
+    events,
+    onStage: (stage, state, reason) => {
+      events.push(reason === undefined ? [stage, state] : [stage, state, reason])
+    },
+  }
+}
+
+test("worktree stage events follow the real creation boundaries", async () => {
+  const runner = createFakeRemote({ repo: REPO })
+  const { events, onStage } = stageEvents()
+  let duringOperation = null
+  const run = runner.run.bind(runner)
+  runner.run = async (command, signal) => {
+    if (duringOperation === null && command.includes("worktree add")) duringOperation = events.slice()
+    return run(command, signal)
+  }
+  const created = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: true,
+    onStage,
+  })
+  assert.equal(created.created, true)
+  assert.deepEqual(duringOperation, [
+    ["prepare", "done"],
+    ["checkout", "running"],
+  ])
+  assert.deepEqual(events, [
+    ["prepare", "done"],
+    ["checkout", "running"],
+    ["checkout", "done"],
+    ["submodules", "done"],
+  ])
+})
+
+test("reusing an existing worktree reports skipped stages with their reasons", async () => {
+  const runner = createFakeRemote({ repo: REPO })
+  let submoduleRuns = 0
+  const run = runner.run.bind(runner)
+  runner.run = async (command, commandSignal) => {
+    if (command.includes("submodule update --init --recursive")) submoduleRuns += 1
+    return run(command, commandSignal)
+  }
+  const first = stageEvents()
+  const created = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: true,
+    onStage: first.onStage,
+  })
+  assert.equal(created.created, true)
+  assert.equal(submoduleRuns, 1)
+  const second = stageEvents()
+  const reused = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: true,
+    onStage: second.onStage,
+  })
+  assert.equal(reused.created, false)
+  assert.deepEqual(second.events, [
+    ["prepare", "done"],
+    ["checkout", "skipped", "already-created"],
+    ["submodules", "skipped", "already-created"],
+  ])
+  assert.equal(runner.world.addCount, 1)
+  assert.equal(submoduleRuns, 1)
+  const third = stageEvents()
+  const disabled = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: false,
+    onStage: third.onStage,
+  })
+  assert.equal(disabled.created, false)
+  assert.deepEqual(third.events, [
+    ["prepare", "done"],
+    ["checkout", "skipped", "already-created"],
+    ["submodules", "skipped", "disabled"],
+  ])
+  assert.equal(runner.world.addCount, 1)
+  assert.equal(submoduleRuns, 1)
+})
+
+test("a failed remote submodule initialization reports the submodule stage without a fake run", async () => {
+  const runner = createFakeRemote({ repo: REPO })
+  const { events, onStage } = stageEvents()
+  let failSubmodule = true
+  const run = runner.run.bind(runner)
+  runner.run = async (command, commandSignal) => {
+    if (failSubmodule && command.includes("submodule update --init --recursive")) {
+      return { ok: true, stdout: RECORD_MARKERS.submoduleFailed, stderr: "" }
+    }
+    return run(command, commandSignal)
+  }
+  await failsWith("WORKTREE_SUBMODULE_FAILED", () =>
+    ensureRemoteWorktree(runner, REPO, SESSION, signal, { submodules: true, onStage }),
+  )
+  assert.deepEqual(events, [
+    ["prepare", "done"],
+    ["checkout", "running"],
+    ["checkout", "done"],
+    ["submodules", "failed"],
+  ])
+  assert.equal(runner.world.records.get(SHORT).created, null)
+  failSubmodule = false
+  events.length = 0
+  const retried = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: true,
+    onStage,
+  })
+  assert.equal(retried.created, true)
+  assert.deepEqual(events, [
+    ["prepare", "done"],
+    ["checkout", "running"],
+    ["checkout", "done"],
+    ["submodules", "done"],
+  ])
+})
+
+test("a throwing stage observer never changes worktree creation", async () => {
+  const runner = createFakeRemote({ repo: REPO })
+  let observed = 0
+  const onStage = () => {
+    observed += 1
+    throw new Error("the observer failed")
+  }
+  const created = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: true,
+    onStage,
+  })
+  assert.equal(created.created, true)
+  assert.ok(observed >= 4)
+  assert.equal(runner.world.records.get(SHORT).created, recordOf())
+  const reused = await ensureRemoteWorktree(runner, REPO, SESSION, signal, {
+    submodules: true,
+    onStage,
+  })
+  assert.equal(reused.created, false)
+  assert.equal(runner.world.addCount, 1)
+})
+
+test("validation failures before touching the remote host report no stage", async () => {
+  const runner = createFakeRemote({ repo: REPO })
+  const { events, onStage } = stageEvents()
+  await failsWith("SETTINGS_INVALID", () =>
+    ensureRemoteWorktree(runner, REPO, SESSION, signal, { baseBranch: "bad branch", onStage }),
+  )
+  assert.deepEqual(events, [])
+  assert.deepEqual(runner.world.records, new Map())
+})
+
+test("a failed submodule initialization keeps the real sanitized Git error when reuse is unavailable", (t) => {
+  const bash = submoduleShell()
+  if (bash === null) {
+    t.skip("POSIX bash is unavailable")
+    return
+  }
+  if (spawnSync("git", ["--version"]).status !== 0) {
+    t.skip("git is unavailable")
+    return
+  }
+  const tmp = makeSubmoduleTemp("rwt-submodule-failure-")
+  try {
+    const { env, git } = submoduleEnv(tmp, bash)
+    if (!preflightSubmoduleShell(bash, env)) {
+      t.skip("POSIX shell tools are unavailable")
+      return
+    }
+    const source = path.join(tmp, "bad-source")
+    fs.mkdirSync(source)
+    git(["init", "-q", "-b", "main"], source)
+    fs.writeFileSync(path.join(source, "hello.txt"), "hello\n")
+    git(["add", "."], source)
+    git(["commit", "-qm", "initial"], source)
+    const main = path.join(tmp, "main-fail")
+    fs.mkdirSync(main)
+    git(["init", "-q", "-b", "main"], main)
+    fs.writeFileSync(path.join(main, "README.md"), "main\n")
+    git(["add", "."], main)
+    git(["commit", "-qm", "initial"], main)
+    git(["submodule", "add", "-q", toShellPath(source), "sub"], main)
+    git(["commit", "-qm", "add submodule"], main)
+    const badUrl = "https://user:secret-pass@example.invalid/team/bad.git?token=hidden-token"
+    fs.writeFileSync(
+      path.join(main, ".gitmodules"),
+      ["[submodule \"sub\"]", "\tpath = sub", "\turl = " + badUrl, ""].join("\n"),
+    )
+    git(["add", ".gitmodules"], main)
+    git(["commit", "-qm", "unreachable submodule URL"], main)
+    git(["config", "submodule.sub.url", badUrl], main)
+    git(["submodule", "deinit", "-f", "--all"], main)
+    fs.rmSync(path.join(main, "sub"), { recursive: true, force: true })
+    fs.rmSync(path.join(main, ".git", "modules"), { recursive: true, force: true })
+    const cksum = spawnSync(bash, ["-c", "cksum < /dev/null"], { encoding: "utf8", env })
+    assert.equal(cksum.status, 0)
+    const operation = prepareSubmoduleOperation(tmp, "main-fail", cksum.stdout.trim())
+    const result = runSubmoduleOperation(tmp, bash, env, operation)
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    const frame = parseSubmoduleFrame(result.stdout)
+    assert.equal(frame.failed, true, result.stdout.slice(0, 1000))
+    assert.ok(frame.raw.includes("fatal:"), frame.raw.slice(0, 1000))
+    assert.ok(frame.raw.includes("example.invalid"))
+    assert.ok(frame.raw.includes("secret-pass"))
+    assert.ok(frame.raw.includes("hidden-token"))
+    assert.equal(result.stdout.includes(RECORD_MARKERS.created), false)
+    assert.equal(fs.existsSync(operation.createdPath), false)
+    const clean = sanitizeSubmoduleFailure(frame.raw)
+    assert.match(clean, /fatal:/)
+    assert.match(clean, /example\.invalid/)
+    assert.ok(clean.length <= 4000)
+    assert.ok(!clean.includes("secret-pass"))
+    assert.ok(!clean.includes("hidden-token"))
+    assert.ok(!clean.includes("user:"))
+    assert.ok(!clean.includes("__RWT_"))
+    assert.ok(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(clean))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  }
 })

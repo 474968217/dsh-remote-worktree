@@ -126,6 +126,158 @@ function makeCleanup(status, reason = null, extra = {}) {
   }
 }
 
+function makeSettingsFile(overrides = {}) {
+  return {
+    version: 1,
+    revision: overrides.revision ?? 3,
+    global: {
+      executionMode: "auto",
+      sshAlias: "",
+      submodules: false,
+      baseBranch: "",
+      archiveCleanup: true,
+      quotaGiB: 0,
+      localMirrorCleanup: false,
+      localMirrorQuotaGiB: 0,
+      ...(overrides.global ?? {}),
+    },
+    workspaces: overrides.workspaces ?? {},
+  }
+}
+
+function makeSpace(extra = {}) {
+  return {
+    workspaceId: null,
+    measuredAt: Date.UTC(2026, 0, 2, 3, 4, 0),
+    quotaGiB: 0,
+    quotaBytes: 0,
+    quotaEnabled: false,
+    localQuotaGiB: 0,
+    localQuotaBytes: 0,
+    localQuotaEnabled: false,
+    overLocalQuota: false,
+    localEnforcement: null,
+    settingsScope: "global",
+    records: [],
+    groups: [],
+    usedBytes: 0,
+    usedLocalBytes: 0,
+    remoteComplete: true,
+    localComplete: true,
+    complete: true,
+    overQuota: false,
+    counts: { total: 0, active: 0, archived: 0, pending: 0, retained: 0, blocked: 0, removed: 0, eligible: 0 },
+    ...extra,
+  }
+}
+
+function makePageHost(overrides = {}) {
+  const events = { actions: [], lists: 0, reads: [], saves: [], spaces: [], quota: [] }
+  const defaults = overrides.defaults ?? makeSettingsFile().global
+  const host = {
+    events,
+    records: overrides.records ?? [],
+    file: overrides.file ?? makeSettingsFile(),
+    space: overrides.space ?? makeSpace(),
+    workspaces: overrides.workspaces ?? [{ id: "w1", name: "Demo" }],
+    defaults,
+    resolved: overrides.resolved ?? {},
+    call: async (action, sessionId, name) => {
+      events.actions.push([action, sessionId, name])
+      if (overrides.onCall) return overrides.onCall(action, sessionId, host)
+      return { ok: true, state: { phase: "idle" } }
+    },
+    listCleanup: async () => {
+      events.lists += 1
+      if (overrides.onList) return overrides.onList(host)
+      return { ok: true, records: host.records }
+    },
+    readSpace: async (workspaceId) => {
+      events.spaces.push(workspaceId ?? null)
+      if (overrides.onSpace) return overrides.onSpace(workspaceId, host)
+      return { ok: true, snapshot: host.space }
+    },
+    readSettings: async (workspaceId) => {
+      events.reads.push(workspaceId ?? null)
+      if (overrides.onReadSettings) return overrides.onReadSettings(workspaceId, host)
+      const payload = { ok: true, file: host.file, workspaces: host.workspaces, defaults: host.defaults }
+      if (workspaceId) payload.resolved = { settings: host.resolved[workspaceId] ?? host.file.global, scope: "global" }
+      return payload
+    },
+    saveSettings: async (body) => {
+      events.saves.push(body)
+      if (overrides.onSave) return overrides.onSave(body, host)
+      return {
+        ok: true,
+        file: host.file,
+        workspaces: host.workspaces,
+        defaults: host.defaults,
+        resolved: { settings: host.file.global, scope: body.scope === "workspace" ? "workspace" : "global" },
+      }
+    },
+    enforceQuota: async (workspaceId) => {
+      events.quota.push(workspaceId ?? null)
+      if (overrides.onEnforceQuota) return overrides.onEnforceQuota(workspaceId, host)
+      return { ok: true, result: {} }
+    },
+  }
+  return host
+}
+
+function codedError(code, message = "failure") {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+function fieldNode(tree, name) {
+  return findAll(tree, "div").find((node) => node.props["data-remote-worktree-field"] === name)
+}
+
+function fieldInput(tree, name) {
+  const field = fieldNode(tree, name)
+  assert.ok(field, "the settings form has field " + name)
+  return findAll(field, "input")[0] ?? findAll(field, "select")[0]
+}
+
+function pageRows(tree) {
+  return findAll(tree, "div").filter((node) => node.props["data-remote-worktree-row"])
+}
+
+function rowNode(tree, sessionId) {
+  return pageRows(tree).find((node) => node.props["data-remote-worktree-session"] === sessionId)
+}
+
+function rowActions(row) {
+  return findAll(row, "button").map((button) => [button.props["data-remote-worktree-action"], button.children[0]])
+}
+
+function pageButton(tree, action) {
+  return findAll(tree, "button").find((button) => button.props["data-remote-worktree-action"] === action)
+}
+
+function tabButton(tree, id) {
+  return findAll(tree, "button").find((button) => button.props["data-remote-worktree-tab"] === id)
+}
+
+async function mountPage(host, props = {}) {
+  const React = makeReact()
+  const Page = client.createSettingsPage(React, host)
+  const first = render(React, Page, props)
+  const disposers = first.effects.map((effect) => effect())
+  await settle()
+  return {
+    React,
+    Page,
+    props,
+    first: first.tree,
+    render: () => render(React, Page, props).tree,
+    dispose: () => {
+      for (const dispose of disposers) dispose?.()
+    },
+  }
+}
+
 function makeReact() {
   const hooks = []
   const effects = []
@@ -228,17 +380,21 @@ test("the client entry registers its New Session option and its Session header e
   module.apply(ctx)
   assert.deepEqual(owners, [
     "conversation.hero.options",
+    "conversation.input.dock",
     "conversation.session.header.actions",
-    "shell.overlay",
+    "settings.section",
   ])
   assert.deepEqual(
     slots.map((slot) => [slot.spec.name, slot.spec.id]),
     [
       ["conversation.hero.options", "remote-worktree.option"],
+      ["conversation.input.dock", "remote-worktree.progress"],
       ["conversation.session.header.actions", "remote-worktree.status"],
-      ["shell.overlay", "remote-worktree.cleanup"],
+      ["settings.section", "remote-worktree"],
     ],
   )
+  assert.deepEqual(slots.map((slot) => slot.spec.order), [undefined, 5, 45, 60])
+  assert.equal(typeof slots[3].spec.label, "function")
   for (const slot of slots) assert.equal(typeof slot.component, "function")
 })
 
@@ -527,7 +683,46 @@ test("the New Session option disarms the handoff when it is unchecked", async ()
   for (const cleanup of cleanups) cleanup?.()
 })
 
-test("the option offers the way out of a held message", async () => {
+test("a discarded handoff can be armed again from the option", async () => {
+  const React = makeReact()
+  const host = makeHost(async (action) => ({
+    ok: true,
+    remoteBound: true,
+    state: { phase: action === "arm" ? "armed" : "cancelled" },
+  }))
+  const blocks = makeBlocks()
+  const Option = client.createOption(React, host, blocks)
+  const first = render(React, Option, { sessionId: "s1" })
+  const cleanups = first.effects.map((effect) => effect())
+  await settle()
+  const discarded = render(React, Option, { sessionId: "s1" })
+  assert.equal(discarded.tree.props["data-remote-worktree-option"], "cancelled")
+  const phase = findAll(discarded.tree, "span").find((span) => span.props.key === "phase")
+  assert.equal(phase.children[0], "Discarded")
+  assert.deepEqual(findAll(discarded.tree, "button"), [])
+  const box = findAll(discarded.tree, "input")[0]
+  assert.equal(box.props.checked, false)
+  assert.equal(box.props.disabled, false)
+  box.props.onChange({ target: { checked: true } })
+  // The fresh arm blocks the composer before it travels and releases it when the arm settles.
+  assert.deepEqual(blocks.calls, [["s1", { reason: "Preparing the remote worktree for this Session." }]])
+  await settle()
+  assert.deepEqual(blocks.calls[1], ["s1", undefined])
+  assert.deepEqual(
+    host.calls.map((call) => [call.action, call.sessionId]),
+    [
+      ["state", "s1"],
+      ["arm", "s1"],
+    ],
+  )
+  const rearmed = render(React, Option, { sessionId: "s1" })
+  assert.equal(rearmed.tree.props["data-remote-worktree-option"], "armed")
+  assert.equal(findAll(rearmed.tree, "input")[0].props.checked, true)
+  assert.equal(findAll(rearmed.tree, "input")[0].props.disabled, false)
+  for (const cleanup of cleanups) cleanup?.()
+})
+
+test("the option leaves settling a held message to the input dock", async () => {
   const React = makeReact()
   const host = makeHost(async () => ({
     ok: true,
@@ -541,18 +736,15 @@ test("the option offers the way out of a held message", async () => {
   assert.equal(second.tree.props["data-remote-worktree-option"], "failed")
   // A handoff that already started can only be settled, never disarmed.
   assert.equal(findAll(second.tree, "input")[0].props.disabled, true)
-  const buttons = findAll(second.tree, "button")
-  assert.deepEqual(
-    buttons.map((button) => button.children[0]),
-    ["Retry", "Discard"],
+  // The settling actions and the failure are on the input dock card, not duplicated here.
+  assert.deepEqual(findAll(second.tree, "button"), [])
+  assert.equal(
+    findAll(second.tree, "span").find((span) => span.props.title === "m"),
+    undefined,
   )
-  const reason = findAll(second.tree, "span").find((span) => span.props.title === "m")
-  assert.ok(reason, "the reason of the hold is shown")
-  buttons[1].props.onClick()
-  await settle()
   assert.deepEqual(
     host.calls.map((call) => call.action),
-    ["state", "cancel"],
+    ["state"],
   )
   for (const cleanup of cleanups) cleanup?.()
 })
@@ -624,7 +816,7 @@ test("the Session header shows nothing without a handoff", async () => {
   for (const cleanup of cleanups) cleanup?.()
 })
 
-test("the Session header shows the state and the way out of a held message", async () => {
+test("the Session header leaves a held handoff and its actions to the input dock", async () => {
   const React = makeReact()
   const host = makeHost(async () => ({
     ok: true,
@@ -635,36 +827,366 @@ test("the Session header shows the state and the way out of a held message", asy
   const cleanups = first.effects.map((effect) => effect())
   await settle()
   const second = render(React, Status, { sessionId: "s1" })
-  assert.equal(second.tree.props["data-remote-worktree"], "failed")
-  assert.equal(labelOf(second.tree), "Held")
-  const buttons = findAll(second.tree, "button")
-  assert.deepEqual(
-    buttons.map((button) => button.children[0]),
-    ["Retry", "Discard"],
-  )
-  buttons[0].props.onClick()
-  await settle()
+  assert.equal(second.tree, null)
   assert.deepEqual(
     host.calls.map((call) => call.action),
-    ["state", "retry"],
+    ["state"],
   )
   for (const cleanup of cleanups) cleanup?.()
 })
 
-test("the Session header reports a refusal", async () => {
+test("the Session header hides a refusal that has no cleanup content", async () => {
   const React = makeReact()
   const Status = client.createStatus(React, makeHost(async () => ({ ok: false, error: "refused" })))
   const first = render(React, Status, { sessionId: "s1" })
   const cleanups = first.effects.map((effect) => effect())
   await settle()
   const second = render(React, Status, { sessionId: "s1" })
-  assert.equal(second.tree.props["data-remote-worktree"], "idle")
-  assert.equal(labelOf(second.tree), "Remote worktree")
-  assert.deepEqual(findAll(second.tree, "button"), [])
-  const error = findAll(second.tree, "span").find((span) => span.props.title === "refused")
-  assert.ok(error, "the refusal is shown")
-  assert.equal(error.children[0], "refused")
+  assert.equal(second.tree, null)
   for (const cleanup of cleanups) cleanup?.()
+})
+
+test("the Session header shows the complete refusal beside cleanup content instead of clipping it", async () => {
+  const React = makeReact()
+  const message = "The submodules could not be initialized.\n" + "hypolymodels: missing LFS object. ".repeat(20)
+  const host = makeHost(async (action) => {
+    if (action === "cleanup") throw new Error(message)
+    return {
+      ok: true,
+      state: { phase: "idle" },
+      cleanup: makeCleanup("retained", { code: "WORKTREE_DIRTY", message: "dirty worktree" }),
+    }
+  })
+  const Status = client.createStatus(React, host)
+  const first = render(React, Status, { sessionId: "s1" })
+  const cleanups = first.effects.map((effect) => effect())
+  await settle()
+  const offered = render(React, Status, { sessionId: "s1" }).tree
+  buttonNamed(offered, "Retry cleanup").props.onClick()
+  await settle()
+  const second = render(React, Status, { sessionId: "s1" })
+  const error = findAll(second.tree, "span").find((span) => span.props.title === message)
+  assert.ok(error, "the refusal is shown")
+  assert.equal(error.children[0], message)
+  assert.equal(error.props.style.whiteSpace, "pre-wrap")
+  assert.equal(error.props.style.overflowWrap, "anywhere")
+  assert.equal(error.props.style.overflowY, "auto")
+  assert.equal(second.tree.props.style.flexWrap, "wrap")
+  for (const cleanup of cleanups) cleanup?.()
+})
+
+test("the input dock card renders the Host's four preparation stages while holding", async () => {
+  const React = makeReact()
+  const host = makeHost(async () => ({
+    ok: true,
+    state: {
+      phase: "holding",
+      progress: {
+        attempt: 1,
+        stages: [
+          { stage: "prepare", state: "done", startedAt: 1, endedAt: 2 },
+          { stage: "checkout", state: "running", startedAt: 2, endedAt: null },
+          { stage: "submodules", state: "pending", startedAt: null, endedAt: null },
+          { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+        ],
+        current: "checkout",
+        failedStage: null,
+        error: null,
+      },
+      attemptHistory: [],
+    },
+  }))
+  const Dock = client.createProgress(React, host)
+  const first = render(React, Dock, { sessionId: "s1" })
+  assert.equal(first.tree, null)
+  const cleanups = first.effects.map((effect) => effect())
+  await settle()
+  const tree = render(React, Dock, { sessionId: "s1" }).tree
+  assert.equal(tree.props["data-remote-worktree-progress"], "holding")
+  const card = findAll(tree, "section")[0]
+  assert.equal(card.props["aria-label"], "Preparing the remote worktree")
+  assert.equal(card.props["aria-busy"], true)
+  const steps = findAll(tree, "li").filter((li) => li.props["data-remote-worktree-step"])
+  assert.deepEqual(
+    steps.map((li) => [li.props["data-remote-worktree-step"], li.props["data-state"]]),
+    [
+      ["prepare", "done"],
+      ["checkout", "running"],
+      ["submodules", "pending"],
+      ["bind", "pending"],
+    ],
+  )
+  assert.equal(steps[1].props["data-remote-worktree-current"], "true")
+  assert.equal(steps[1].props["aria-current"], "step")
+  assert.equal(steps[0].props["data-remote-worktree-current"], undefined)
+  assert.deepEqual(buttonLabels(tree), [])
+  for (const text of [
+    "Preparing the remote worktree",
+    "Prepare remote worktree",
+    "Fetch / check out files",
+    "Initialize submodules",
+    "Bind Session",
+    "Done",
+    "In progress",
+    "Waiting",
+  ]) {
+    assert.ok(treeText(tree).includes(text), "the card shows " + text)
+  }
+  assert.deepEqual(
+    host.calls.map((call) => call.action),
+    ["state"],
+  )
+  for (const cleanup of cleanups) cleanup?.()
+})
+
+test("the input dock card renders skipped stages in a neutered state with their reason", async () => {
+  const cases = [
+    ["disabled", "Submodules disabled"],
+    ["already-created", "Already created"],
+  ]
+  for (const [reason, label] of cases) {
+    const React = makeReact()
+    const host = makeHost(async () => ({
+      ok: true,
+      state: {
+        phase: "holding",
+        progress: {
+          attempt: 1,
+          stages: [
+            { stage: "prepare", state: "done", startedAt: 1, endedAt: 2 },
+            { stage: "checkout", state: "running", startedAt: 2, endedAt: null },
+            { stage: "submodules", state: "skipped", reason, startedAt: null, endedAt: null },
+            { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+          ],
+          current: "checkout",
+        },
+      },
+    }))
+    const Dock = client.createProgress(React, host)
+    const first = render(React, Dock, { sessionId: "s1" })
+    const cleanups = first.effects.map((effect) => effect())
+    await settle()
+    const tree = render(React, Dock, { sessionId: "s1" }).tree
+    const skipped = findAll(tree, "li").find((li) => li.props["data-remote-worktree-step"] === "submodules")
+    assert.equal(skipped.props["data-state"], "skipped")
+    assert.equal(skipped.props["data-remote-worktree-step-reason"], reason)
+    assert.equal(skipped.props.style.fontStyle, "italic")
+    assert.equal(skipped.props.style.opacity, 0.55)
+    const done = findAll(tree, "li").find((li) => li.props["data-remote-worktree-step"] === "prepare")
+    assert.equal(done.props.style.fontStyle, undefined)
+    assert.ok(treeText(skipped).includes(label), "the skipped stage explains " + label)
+    assert.equal(treeText(skipped).includes("Skipped"), false)
+    for (const cleanup of cleanups) cleanup?.()
+  }
+})
+
+test("the failed input dock card shows the complete error, attempt history, and settling actions", async () => {
+  const React = makeReact()
+  const message = "The submodules could not be initialized.\n" + "hypolymodels: missing LFS object. ".repeat(20)
+  const long = "remote checkout timed out after 120s: " + "retry detail ".repeat(30)
+  const host = makeHost(async () => ({
+    ok: true,
+    state: {
+      phase: "failed",
+      progress: {
+        attempt: 2,
+        stages: [
+          { stage: "prepare", state: "done", startedAt: 1, endedAt: 2 },
+          { stage: "checkout", state: "failed", startedAt: 2, endedAt: 3 },
+          { stage: "submodules", state: "pending", startedAt: null, endedAt: null },
+          { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+        ],
+        current: "checkout",
+        failedStage: "checkout",
+        error: { code: "CHECKOUT_FAILED", message },
+      },
+      attemptHistory: [
+        {
+          attempt: 1,
+          startedAt: 1,
+          endedAt: 2,
+          outcome: "failed",
+          failedStage: "prepare",
+          error: { code: "LOCK_FAILED", message: "the lock was held" },
+        },
+        { attempt: 2, startedAt: 3, endedAt: 4, outcome: "failed", failedStage: "checkout", error: long },
+      ],
+    },
+  }))
+  const Dock = client.createProgress(React, host)
+  const first = render(React, Dock, { sessionId: "s1" })
+  const cleanups = first.effects.map((effect) => effect())
+  await settle()
+  const tree = render(React, Dock, { sessionId: "s1" }).tree
+  assert.equal(tree.props["data-remote-worktree-progress"], "failed")
+  const card = findAll(tree, "section")[0]
+  assert.equal(card.props["aria-label"], "Could not prepare the remote worktree")
+  assert.equal(card.props["aria-busy"], false)
+  const failedStage = findAll(tree, "li").find((li) => li.props["data-remote-worktree-step"] === "checkout")
+  assert.equal(failedStage.props["data-state"], "failed")
+  const reason = findAll(tree, "span").find((span) => span.props.key === "reason")
+  assert.ok(reason, "the preparation failure is shown")
+  assert.equal(reason.children[0], message)
+  assert.equal(reason.props.style.whiteSpace, "pre-wrap")
+  assert.equal(reason.props.style.overflowWrap, "anywhere")
+  assert.equal(reason.props.style.overflowY, "auto")
+  const rows = findAll(tree, "li").filter((li) => li.props["data-remote-worktree-history-attempt"])
+  assert.deepEqual(
+    rows.map((li) => [li.props["data-remote-worktree-history-attempt"], li.props["data-remote-worktree-history-outcome"]]),
+    [
+      ["1", "failed"],
+      ["2", "failed"],
+    ],
+  )
+  assert.equal(rows[1].props["data-remote-worktree-history-current"], "true")
+  assert.equal(rows[0].props["data-remote-worktree-history-current"], undefined)
+  assert.ok(treeText(rows[0]).includes("#1"))
+  assert.ok(treeText(rows[0]).includes("Prepare remote worktree"))
+  assert.ok(treeText(rows[0]).includes("the lock was held"))
+  assert.ok(treeText(rows[1]).includes("Fetch / check out files"))
+  const summary = findAll(rows[1], "span").find((span) =>
+    Object.prototype.hasOwnProperty.call(span.props, "data-remote-worktree-history-error"),
+  )
+  assert.ok(summary.children[0].endsWith("…"))
+  assert.ok(summary.children[0].length <= 160)
+  assert.equal(summary.props.title, long)
+  assert.deepEqual(buttonLabels(tree), ["Retry", "Discard"])
+  findAll(tree, "button")[0].props.onClick()
+  await settle()
+  assert.deepEqual(
+    host.calls.map((call) => call.action),
+    ["state", "retry"],
+  )
+  const afterRetry = render(React, Dock, { sessionId: "s1" }).tree
+  findAll(afterRetry, "button")[1].props.onClick()
+  await settle()
+  assert.deepEqual(
+    host.calls.map((call) => call.action),
+    ["state", "retry", "cancel"],
+  )
+  for (const cleanup of cleanups) cleanup?.()
+})
+
+test("the blocked and aborted cards show their error and settling actions while other phases render nothing", async () => {
+  for (const phase of ["blocked", "aborted"]) {
+    const React = makeReact()
+    const host = makeHost(async () => ({
+      ok: true,
+      state: {
+        phase,
+        progress: {
+          attempt: 3,
+          stages: [
+            { stage: "prepare", state: "failed", startedAt: 1, endedAt: 2 },
+            { stage: "checkout", state: "pending", startedAt: null, endedAt: null },
+            { stage: "submodules", state: "pending", startedAt: null, endedAt: null },
+            { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+          ],
+          current: "prepare",
+          failedStage: "prepare",
+          error: "the base branch refused the lock",
+        },
+        attemptHistory: [],
+      },
+    }))
+    const Dock = client.createProgress(React, host)
+    const first = render(React, Dock, { sessionId: "s1" })
+    const cleanups = first.effects.map((effect) => effect())
+    await settle()
+    const tree = render(React, Dock, { sessionId: "s1" }).tree
+    assert.equal(tree.props["data-remote-worktree-progress"], phase)
+    const card = findAll(tree, "section")[0]
+    assert.equal(
+      card.props["aria-label"],
+      phase === "blocked" ? "Remote worktree preparation blocked" : "Remote worktree preparation aborted",
+    )
+    assert.equal(card.props["aria-busy"], false)
+    const reason = findAll(tree, "span").find((span) => span.props.key === "reason")
+    assert.equal(reason.children[0], "the base branch refused the lock")
+    assert.deepEqual(buttonLabels(tree), ["Retry", "Discard"])
+    for (const cleanup of cleanups) cleanup?.()
+  }
+  const hidden = [
+    ["idle", { attempt: 1, stages: [{ stage: "prepare", state: "done", startedAt: 1, endedAt: 2 }] }],
+    ["armed", { attempt: 1, stages: [{ stage: "prepare", state: "pending", startedAt: null, endedAt: null }] }],
+    ["delivered", { attempt: 1, stages: [{ stage: "prepare", state: "done", startedAt: 1, endedAt: 2 }] }],
+    ["cancelled", { attempt: 1, stages: [{ stage: "prepare", state: "pending", startedAt: null, endedAt: null }] }],
+  ]
+  for (const [phase, progress] of hidden) {
+    const React = makeReact()
+    const host = makeHost(async () => ({ ok: true, state: { phase, progress } }))
+    const Dock = client.createProgress(React, host)
+    const first = render(React, Dock, { sessionId: "s1" })
+    const cleanups = first.effects.map((effect) => effect())
+    await settle()
+    assert.equal(render(React, Dock, { sessionId: "s1" }).tree, null, phase + " renders no card")
+    for (const cleanup of cleanups) cleanup?.()
+  }
+  for (const phase of ["holding", "failed", "blocked", "aborted"]) {
+    const React = makeReact()
+    const host = makeHost(async () => ({ ok: true, state: { phase } }))
+    const Dock = client.createProgress(React, host)
+    const first = render(React, Dock, { sessionId: "s1" })
+    const cleanups = first.effects.map((effect) => effect())
+    await settle()
+    assert.equal(
+      render(React, Dock, { sessionId: "s1" }).tree,
+      null,
+      phase + " without a progress snapshot renders no card",
+    )
+    for (const cleanup of cleanups) cleanup?.()
+  }
+})
+
+test("the input dock owns settling actions and errors so the option and header do not repeat them", async () => {
+  const state = {
+    phase: "failed",
+    error: { code: "HOLD_FAILED", message: "hold failed" },
+    progress: {
+      attempt: 1,
+      stages: [
+        { stage: "prepare", state: "failed", startedAt: 1, endedAt: 2 },
+        { stage: "checkout", state: "pending", startedAt: null, endedAt: null },
+        { stage: "submodules", state: "pending", startedAt: null, endedAt: null },
+        { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+      ],
+      current: "prepare",
+      failedStage: "prepare",
+      error: { code: "HOLD_FAILED", message: "hold failed" },
+    },
+  }
+  const host = makeHost(async () => ({ ok: true, state }))
+  const React = makeReact()
+  const Option = client.createOption(React, host, makeBlocks())
+  const Status = client.createStatus(React, host)
+  const Dock = client.createProgress(React, host)
+  for (const [name, Component] of [["option", Option], ["header", Status]]) {
+    const first = render(React, Component, { sessionId: "s1" })
+    const cleanups = first.effects.map((effect) => effect())
+    await settle()
+    const tree = render(React, Component, { sessionId: "s1" }).tree
+    if (name === "option") {
+      assert.equal(tree.props["data-remote-worktree-option"], "failed")
+      assert.equal(findAll(tree, "input")[0].props.disabled, true)
+      assert.deepEqual(findAll(tree, "button"), [])
+      assert.equal(
+        findAll(tree, "span").find((span) => span.props.key === "error" || span.props.key === "reason"),
+        undefined,
+      )
+    } else {
+      assert.equal(tree, null)
+    }
+    for (const cleanup of cleanups) cleanup?.()
+  }
+  const dockFirst = render(React, Dock, { sessionId: "s1" })
+  const dockCleanups = dockFirst.effects.map((effect) => effect())
+  await settle()
+  const dockTree = render(React, Dock, { sessionId: "s1" }).tree
+  assert.deepEqual(buttonLabels(dockTree), ["Retry", "Discard"])
+  findAll(dockTree, "button")[0].props.onClick()
+  await settle()
+  assert.ok(host.calls.some((call) => call.action === "retry"))
+  for (const cleanup of dockCleanups) cleanup?.()
 })
 
 function makeBlocks() {
@@ -1054,13 +1576,12 @@ test("cleanup status coexists with a held handoff without mixing actions", async
   const second = render(React, Status, { sessionId: "s1" })
   assert.equal(second.tree.props["data-remote-worktree"], "failed")
   assert.equal(second.tree.props["data-remote-worktree-cleanup"], "retained")
-  assert.equal(labelOf(second.tree), "Held")
   const buttons = findAll(second.tree, "button")
   assert.deepEqual(
     buttons.map((button) => button.children[0]),
-    ["Retry", "Discard", "Retry cleanup", "Dismiss", "Keep permanently"],
+    ["Retry cleanup", "Dismiss", "Keep permanently"],
   )
-  buttons[2].props.onClick()
+  buttons[0].props.onClick()
   await settle()
   assert.deepEqual(
     host.calls.map((call) => call.action),
@@ -1071,7 +1592,7 @@ test("cleanup status coexists with a held handoff without mixing actions", async
   assert.equal(third.tree.props["data-remote-worktree-cleanup"], "removed")
   assert.deepEqual(
     findAll(third.tree, "button").map((button) => button.children[0]),
-    ["Retry", "Discard", "Restore worktree"],
+    ["Restore worktree"],
   )
   for (const cleanup of cleanups) cleanup?.()
 })
@@ -1395,7 +1916,6 @@ test("a clipboard failure shows a temporary note and leaves the state snapshot a
         assert.ok(note, "the copy failure is shown")
         assert.equal(note.children[0], "Could not copy to the clipboard.")
         assert.equal(failed.props["data-remote-worktree"], "delivered")
-        assert.equal(labelOf(failed), "Delivered")
         // The poll of the snapshot keeps working and still reads the same delivered state.
         poll()
         await settle()
@@ -1405,7 +1925,6 @@ test("a clipboard failure shows a temporary note and leaves the state snapshot a
         )
         const afterPoll = render(React, Status, { sessionId: "s1" }).tree
         assert.equal(afterPoll.props["data-remote-worktree"], "delivered")
-        assert.equal(labelOf(afterPoll), "Delivered")
 
         // The note is local and temporary: its effect clears it after a few seconds.
         const offeredAgain = render(React, Status, { sessionId: "s1" })
@@ -1518,9 +2037,132 @@ test("the Client registers its dictionaries through Locale and renders its trans
     "action.open",
     "action.copyPath",
     "action.copyMirror",
+    "progress.title.holding",
+    "progress.title.failed",
+    "progress.title.blocked",
+    "progress.title.aborted",
+    "progress.stage.prepare",
+    "progress.stage.checkout",
+    "progress.stage.submodules",
+    "progress.stage.bind",
+    "progress.skip.disabled",
+    "progress.skip.already-created",
+    "progress.state.pending",
+    "progress.state.running",
+    "progress.state.done",
+    "progress.state.failed",
+    "progress.state.skipped",
+    "progress.history",
+    "progress.outcome.delivered",
+    "progress.outcome.failed",
+    "progress.outcome.blocked",
+    "progress.outcome.cancelled",
+    "progress.outcome.aborted",
+    "action.retryCleanup",
+    "action.restore",
+    "action.dismiss",
+    "action.cleanLocal",
     "cleanup.panelTitle",
     "cleanup.listFailed",
     "cleanup.actionFailed",
+    "settings.title",
+    "settings.close",
+    "tabs.worktrees",
+    "tabs.settings",
+    "page.loading",
+    "page.refresh",
+    "page.workspaceFilter",
+    "page.allWorkspaces",
+    "page.cleanupFailed",
+    "page.spaceFailed",
+    "page.actionFailed",
+    "page.noWorktrees",
+    "page.summary.pending",
+    "page.summary.retained",
+    "page.summary.blocked",
+    "page.summary.remoteSize",
+    "page.summary.localSize",
+    "page.summary.measuredAt",
+    "page.summary.incomplete",
+    "page.summary.unknown",
+    "page.quota",
+    "page.quotaOver",
+    "page.enforceQuota",
+    "page.quotaEnforced",
+    "page.quotaDisabled",
+    "page.quotaWithin",
+    "page.quotaIncomplete",
+    "page.quotaNoCandidates",
+    "page.quotaSettingsChanged",
+    "page.quotaCancelled",
+    "page.quotaCleanupFailed",
+    "page.localQuota",
+    "page.localQuotaOver",
+    "page.localQuotaUsed",
+    "page.localQuotaNotEnabledHint",
+    "page.localEnforcement",
+    "page.localEnforcementRemoved",
+    "page.localEnforcementRetained",
+    "page.localEnforcementStopped",
+    "page.localEnforcementReason.done",
+    "page.localEnforcementReason.disabled",
+    "page.localEnforcementReason.within",
+    "page.localEnforcementReason.incomplete",
+    "page.localEnforcementReason.noCandidates",
+    "page.localEnforcementReason.settingsChanged",
+    "page.localEnforcementReason.cancelled",
+    "page.localEnforcementReason.failed",
+    "row.sourceWorkspace",
+    "row.sourceWorkspaceUnknown",
+    "row.repository",
+    "row.branch",
+    "row.phase",
+    "row.remote",
+    "row.local",
+    "row.keep",
+    "row.keepSet",
+    "row.keepUnset",
+    "row.reason",
+    "row.localReclaimed",
+    "phase.worktree.active",
+    "phase.worktree.archived",
+    "phase.worktree.restoring",
+    "phase.worktree.removed",
+    "state.present",
+    "state.removed",
+    "state.unknown",
+    "state.not-applicable",
+    "settings.scope",
+    "settings.global",
+    "settings.workspace",
+    "settings.pickWorkspace",
+    "settings.loadFailed",
+    "settings.unavailable",
+    "settings.corrupt",
+    "settings.conflict",
+    "settings.saveFailed",
+    "settings.invalid",
+    "settings.invalidNumber",
+    "settings.saved",
+    "settings.save",
+    "settings.saveOverride",
+    "settings.inherit",
+    "settings.inherited",
+    "settings.overridden",
+    "settings.noWorkspace",
+    "settings.noChanges",
+    "settings.revision",
+    "settings.field.archiveCleanup",
+    "settings.field.quotaGiB",
+    "settings.field.localMirrorCleanup",
+    "settings.field.localMirrorQuotaGiB",
+    "settings.field.baseBranch",
+    "settings.field.submodules",
+    "settings.field.executionMode",
+    "settings.field.sshAlias",
+    "settings.mode.auto",
+    "settings.mode.dsh-remote",
+    "settings.mode.ssh",
   ]) {
     assert.ok(Object.prototype.hasOwnProperty.call(registeredDict.en, key), "the dictionary has " + key)
     assert.ok(Object.prototype.hasOwnProperty.call(registeredDict.zh, key), "the dictionary has zh " + key)
@@ -1530,10 +2172,13 @@ test("the Client registers its dictionaries through Locale and renders its trans
     slots.map((slot) => [slot.spec.name, slot.spec.locale]),
     [
       ["conversation.hero.options", "remote-worktree"],
+      ["conversation.input.dock", "remote-worktree"],
       ["conversation.session.header.actions", "remote-worktree"],
-      ["shell.overlay", "remote-worktree"],
+      ["settings.section", "remote-worktree"],
     ],
   )
+  assert.equal(typeof slots[3].spec.label, "function")
+  assert.equal(slots[3].spec.label(), "远程工作树")
 
   const Option = slots[0].component
   const translateZh = (key) => registeredDict.zh[key] ?? key
@@ -1576,13 +2221,10 @@ test("the Client registers its dictionaries through Locale and renders its trans
   const cleanups = first.effects.map((effect) => effect())
   await settle()
   const second = render(statusReact, Status, { sessionId: "s1", t: translateZh })
-  assert.equal(labelOf(second.tree), "已暂留")
   const status = findAll(second.tree, "span").find((span) => span.props.key === "cleanup-status")
   assert.equal(status.children[0], "工作树已永久保留")
   assert.equal(status.props["data-cleanup-keep"], "true")
   assert.deepEqual(buttonLabels(second.tree), [
-    "重试",
-    "丢弃",
     "允许清理",
     "忽略",
     "打开",
@@ -1590,6 +2232,86 @@ test("the Client registers its dictionaries through Locale and renders its trans
     "复制本地镜像",
   ])
   for (const cleanup of cleanups) cleanup?.()
+
+  const holdingHost = makeHost(async () => ({
+    ok: true,
+    state: {
+      phase: "holding",
+      progress: {
+        attempt: 1,
+        stages: [
+          { stage: "prepare", state: "done", startedAt: 1, endedAt: 2 },
+          { stage: "checkout", state: "running", startedAt: 2, endedAt: null },
+          { stage: "submodules", state: "skipped", reason: "disabled", startedAt: null, endedAt: null },
+          { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+        ],
+        current: "checkout",
+      },
+    },
+  }))
+  const dockReact = makeReact()
+  const Dock = client.createProgress(dockReact, holdingHost)
+  const dockFirst = render(dockReact, Dock, { sessionId: "s1", t: translateZh })
+  const dockCleanups = dockFirst.effects.map((effect) => effect())
+  await settle()
+  const dockTree = render(dockReact, Dock, { sessionId: "s1", t: translateZh }).tree
+  assert.equal(findAll(dockTree, "section")[0].props["aria-label"], "正在准备远端工作树")
+  const dockText = treeText(dockTree)
+  for (const text of [
+    "正在准备远端工作树",
+    "准备远端工作树",
+    "获取/检出文件",
+    "初始化子模块",
+    "绑定会话",
+    "完成",
+    "进行中",
+    "等待",
+    "子模块未启用",
+  ]) {
+    assert.ok(dockText.includes(text), "the dock card shows " + text)
+  }
+  for (const cleanup of dockCleanups) cleanup?.()
+
+  const failedHost = makeHost(async () => ({
+    ok: true,
+    state: {
+      phase: "failed",
+      progress: {
+        attempt: 2,
+        stages: [
+          { stage: "prepare", state: "failed", startedAt: 1, endedAt: 2 },
+          { stage: "checkout", state: "pending", startedAt: null, endedAt: null },
+          { stage: "submodules", state: "skipped", reason: "already-created", startedAt: null, endedAt: null },
+          { stage: "bind", state: "pending", startedAt: null, endedAt: null },
+        ],
+        current: "prepare",
+        failedStage: "prepare",
+        error: { code: "X", message: "准备失败原因" },
+      },
+      attemptHistory: [
+        { attempt: 1, startedAt: 1, endedAt: 2, outcome: "failed", failedStage: "prepare", error: "第一次失败" },
+      ],
+    },
+  }))
+  const failedReact = makeReact()
+  const FailedDock = client.createProgress(failedReact, failedHost)
+  const failedFirst = render(failedReact, FailedDock, { sessionId: "s1", t: translateZh })
+  const failedCleanups = failedFirst.effects.map((effect) => effect())
+  await settle()
+  const failedTree = render(failedReact, FailedDock, { sessionId: "s1", t: translateZh }).tree
+  assert.equal(findAll(failedTree, "section")[0].props["aria-label"], "远端工作树准备失败")
+  assert.equal(
+    findAll(failedTree, "span").find((span) => span.props.key === "reason").children[0],
+    "准备失败原因",
+  )
+  assert.deepEqual(buttonLabels(failedTree), ["重试", "丢弃"])
+  const zhHistory = findAll(failedTree, "li").filter((li) => li.props["data-remote-worktree-history-attempt"])
+  assert.equal(zhHistory.length, 1)
+  assert.ok(treeText(zhHistory[0]).includes("#1"))
+  assert.ok(treeText(zhHistory[0]).includes("失败"))
+  assert.ok(treeText(zhHistory[0]).includes("第一次失败"))
+  assert.ok(treeText(failedTree).includes("尝试历史"))
+  for (const cleanup of failedCleanups) cleanup?.()
 })
 
 test("the applied Client omits Open when its context exposes no uiWorkspace service", async () => {
@@ -1614,6 +2336,9 @@ test("the applied Client omits Open when its context exposes no uiWorkspace serv
   }
   module.apply(ctx)
   assert.equal(slots[1].spec.locale, undefined)
+  assert.equal(slots[2].spec.locale, undefined)
+  assert.equal(slots[3].spec.locale, undefined)
+  assert.equal(slots[3].spec.label(), "Remote worktree")
   const iterations = []
   const answer = {
     status: 200,
@@ -1635,10 +2360,10 @@ test("the applied Client omits Open when its context exposes no uiWorkspace serv
       clearInterval: () => undefined,
     },
     async () => {
-      const first = render(React, slots[1].component, { sessionId: "s1" })
+      const first = render(React, slots[2].component, { sessionId: "s1" })
       cleanups = first.effects.map((effect) => effect())
       await settle()
-      tree = render(React, slots[1].component, { sessionId: "s1" }).tree
+      tree = render(React, slots[2].component, { sessionId: "s1" }).tree
     },
   )
   assert.equal(tree.props["data-remote-worktree"], "delivered")
@@ -1747,459 +2472,1785 @@ test("an armed handoff keeps its option even when the Session is not reported re
   for (const cleanup of cleanups) cleanup?.()
 })
 
-test("the global cleanup panel renders nothing while no record still owns a worktree", async () => {
-  const records = []
-  const host = makeHost(
-    () => ({ ok: true }),
-    () => ({ ok: true, records }),
+test("callSettings reads and posts the settings route and keeps Host error codes", async () => {
+  const file = makeSettingsFile()
+  const defaults = makeSettingsFile().global
+  const workspaces = [{ id: "w1", name: "Demo" }]
+  const answer = { status: 200, json: async () => ({ ok: true, file, workspaces, defaults }) }
+  const desktop = fakeFetch(answer)
+  const fromDesktop = await withGlobals({ location: { protocol: "dsh-app:" }, fetch: desktop.impl }, () =>
+    client.callSettings("w1"),
   )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  let poll = null
-  let delay = null
-  let cleared = null
-  await withGlobals(
-    {
-      setInterval: (fn, ms) => {
-        poll = fn
-        delay = ms
-        return 7
-      },
-      clearInterval: (id) => {
-        cleared = id
-      },
-    },
-    async () => {
-      const first = render(React, Panel, {})
-      assert.equal(first.tree, null)
-      const cleanups = first.effects.map((effect) => effect())
-      await settle()
-      assert.equal(delay, 2000)
-      assert.equal(render(React, Panel, {}).tree, null)
-      records.push(makeCleanup("removed"))
-      poll()
-      await settle()
-      assert.equal(render(React, Panel, {}).tree, null, "the removed record stays out of the panel")
-      assert.equal(host.lists.length, 2)
-      for (const cleanup of cleanups) cleanup?.()
-      assert.equal(cleared, 7)
-    },
+  assert.equal(desktop.calls[0].url, "/api/dsh-remote-worktree/settings?workspaceId=w1")
+  assert.equal(desktop.calls[0].options.method, "GET")
+  assert.equal(fromDesktop.ok, true)
+  await withGlobals({ location: { protocol: "dsh-app:" }, fetch: desktop.impl }, () =>
+    client.callSettings(null, { scope: "global", patch: { sshAlias: "prod" }, expectedRevision: 3 }),
+  )
+  assert.equal(desktop.calls[1].url, "/api/dsh-remote-worktree/settings")
+  assert.equal(desktop.calls[1].options.method, "POST")
+  assert.equal(desktop.calls[1].options.headers["Content-Type"], "application/json")
+  assert.deepEqual(JSON.parse(desktop.calls[1].options.body), {
+    scope: "global",
+    patch: { sshAlias: "prod" },
+    expectedRevision: 3,
+  })
+
+  const prefixed = fakeFetch(answer)
+  await withGlobals({ document: { baseURI: "http://127.0.0.1:5106/harness/" }, fetch: prefixed.impl }, () =>
+    client.callSettings("w 1"),
+  )
+  assert.equal(prefixed.calls[0].url, "/harness/dsh-remote-worktree/settings?workspaceId=w%201")
+
+  const conflictFetch = fakeFetch({
+    status: 409,
+    json: async () => ({ ok: false, code: "SETTINGS_CONFLICT", error: "conflict" }),
+  })
+  await assert.rejects(
+    () =>
+      withGlobals({ fetch: conflictFetch.impl }, () =>
+        client.callSettings(null, { scope: "global", patch: {}, expectedRevision: 1 }),
+      ),
+    (error) => error.code === "SETTINGS_CONFLICT" && error.status === 409 && error.answer.code === "SETTINGS_CONFLICT",
+  )
+
+  const unavailableFetch = fakeFetch({
+    status: 503,
+    json: async () => ({ ok: false, code: "SETTINGS_UNAVAILABLE", error: "unavailable" }),
+  })
+  await assert.rejects(
+    () => withGlobals({ fetch: unavailableFetch.impl }, () => client.callSettings(null)),
+    (error) => error.code === "SETTINGS_UNAVAILABLE" && error.status === 503,
+  )
+
+  const corruptFetch = fakeFetch({
+    status: 200,
+    json: async () => ({ ok: true, file: { version: 2 }, workspaces: [], defaults }),
+  })
+  await assert.rejects(
+    () => withGlobals({ fetch: corruptFetch.impl }, () => client.callSettings(null)),
+    (error) => error.code === "SETTINGS_CORRUPT",
+  )
+
+  const garbledFetch = fakeFetch({ status: 200, json: async () => "nope" })
+  await assert.rejects(
+    () => withGlobals({ fetch: garbledFetch.impl }, () => client.callSettings(null)),
+    (error) => error.code === "SETTINGS_BAD_ANSWER",
+  )
+
+  const refusedFetch = fakeFetch({
+    status: 400,
+    json: async () => ({ ok: false, code: "SETTINGS_INVALID", error: "bad quota" }),
+  })
+  await assert.rejects(
+    () => withGlobals({ fetch: refusedFetch.impl }, () => client.callSettings(null)),
+    (error) => error.code === "SETTINGS_INVALID" && error.status === 400,
   )
 })
 
-test("the global cleanup panel shows short ids, statuses, reasons and actions of active records", async () => {
-  const uuid = "01234567-89ab-cdef-0123-456789abcdef"
-  const records = [
-    makeCleanup(
-      "pending",
-      { code: "UNREACHABLE", message: "The remote host is unreachable." },
-      { sessionId: "s1", branch: "dsh/0123456789ab" },
-    ),
-    makeCleanup(
-      "retained",
-      { code: "USER_KEEP", message: "kept by the user" },
-      { sessionId: "s2", branch: "", keep: true },
-    ),
-    makeCleanup("blocked", null, { sessionId: uuid, branch: "" }),
-    makeCleanup("removed", { code: "GONE", message: "gone" }, { sessionId: "s4", branch: "dsh/gone" }),
-  ]
-  const host = makeHost(
-    () => ({ ok: true }),
-    () => ({ ok: true, records }),
+test("callSpace reads the snapshot route and rejects damaged snapshots", async () => {
+  const snapshot = makeSpace({ usedBytes: 4096 })
+  const okFetch = fakeFetch({ status: 200, json: async () => ({ ok: true, snapshot }) })
+  const answer = await withGlobals({ fetch: okFetch.impl }, () => client.callSpace("w1"))
+  assert.equal(okFetch.calls[0].url, "/dsh-remote-worktree/space?workspaceId=w1")
+  assert.equal(okFetch.calls[0].options.method, "GET")
+  assert.equal(answer.snapshot.usedBytes, 4096)
+  await withGlobals({ fetch: okFetch.impl }, () => client.callSpace(null))
+  assert.equal(okFetch.calls[1].url, "/dsh-remote-worktree/space")
+
+  const badFetch = fakeFetch({ status: 200, json: async () => ({ ok: true, snapshot: { records: [] } }) })
+  await assert.rejects(
+    () => withGlobals({ fetch: badFetch.impl }, () => client.callSpace(null)),
+    (error) => error.code === "SPACE_BAD_ANSWER",
   )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  const first = render(React, Panel, {})
-  const cleanups = first.effects.map((effect) => effect())
-  await settle()
-  const tree = render(React, Panel, {}).tree
-  assert.equal(tree.type, "section")
-  assert.equal(tree.props["data-remote-worktree-cleanup-panel"], "true")
-  assert.equal(tree.props.style.position, "fixed")
-  assert.equal(tree.props.style.right, 12)
-  assert.equal(tree.props.style.bottom, 12)
-  assert.equal(tree.props.style.overflowY, "auto")
-  const title = findAll(tree, "span").find((span) => span.props.key === "panel-title")
-  assert.equal(title.children[0], "Worktree cleanup")
-  const rows = cleanupRows(tree)
-  assert.deepEqual(
-    rows.map((row) => row.props["data-remote-worktree-cleanup-row"]),
-    ["pending", "retained", "blocked"],
+  const refusedFetch = fakeFetch({
+    status: 500,
+    json: async () => ({ ok: false, code: "SPACE_SNAPSHOT_FAILED", error: "no snapshot" }),
+  })
+  await assert.rejects(
+    () => withGlobals({ fetch: refusedFetch.impl }, () => client.callSpace(null)),
+    (error) => error.code === "SPACE_SNAPSHOT_FAILED" && error.status === 500,
   )
-  assert.deepEqual(
-    rows.map((row) => row.props["data-remote-worktree-cleanup-id"]),
-    ["dsh/0123456789ab", "s2", "01234567…"],
+  const garbled = fakeFetch({ status: 200, json: async () => null })
+  await assert.rejects(
+    () => withGlobals({ fetch: garbled.impl }, () => client.callSpace(null)),
+    (error) => error.code === "SPACE_BAD_ANSWER",
   )
-  const statusLabels = rows.map(
-    (row) => findAll(row, "span").find((span) => span.props.key === "status").children[0],
-  )
-  assert.deepEqual(statusLabels, ["Cleanup pending", "Worktree kept permanently", "Cleanup blocked"])
-  assert.deepEqual(buttonLabels(rows[0]), ["Retry cleanup", "Keep permanently", "Dismiss"])
-  assert.deepEqual(buttonLabels(rows[1]), ["Allow cleanup", "Dismiss"])
-  assert.deepEqual(buttonLabels(rows[2]), ["Retry cleanup", "Keep permanently", "Dismiss"])
-  const reasons = rows.map(
-    (row) => findAll(row, "span").find((span) => span.props.key === "reason")?.children[0],
-  )
-  assert.deepEqual(reasons, ["The remote host is unreachable.", "kept by the user", undefined])
-  const text = treeText(tree)
-  assert.equal(text.includes(uuid), false, "a full Session UUID is never shown")
-  assert.equal(text.includes("dsh/gone"), false, "a removed record is not shown")
-  for (const cleanup of cleanups) cleanup?.()
 })
 
-test("the global cleanup panel sends cleanup, keep, and unkeep for the record it shows", async () => {
-  let record = makeCleanup(
-    "retained",
-    { code: "STILL_THERE", message: "worktree still present" },
-    { sessionId: "s7" },
+test("callEnforceQuota posts the quota action and validates its answer", async () => {
+  const okFetch = fakeFetch({
+    status: 200,
+    json: async () => ({ ok: true, result: { workspaceId: null, removed: ["s1"], retained: [], stoppedReason: null } }),
+  })
+  const answer = await withGlobals({ fetch: okFetch.impl }, () => client.callEnforceQuota(null))
+  assert.equal(okFetch.calls[0].url, ROUTE)
+  assert.equal(okFetch.calls[0].options.method, "POST")
+  assert.deepEqual(JSON.parse(okFetch.calls[0].options.body), { action: "enforce-quota", workspaceId: null })
+  assert.deepEqual(answer.result.removed, ["s1"])
+  await withGlobals({ fetch: okFetch.impl }, () => client.callEnforceQuota("w1"))
+  assert.deepEqual(JSON.parse(okFetch.calls[1].options.body), { action: "enforce-quota", workspaceId: "w1" })
+
+  const missing = fakeFetch({ status: 200, json: async () => ({ ok: true }) })
+  await assert.rejects(
+    () => withGlobals({ fetch: missing.impl }, () => client.callEnforceQuota(null)),
+    (error) => error.code === "SPACE_ENFORCE_FAILED",
   )
-  const host = makeHost(
-    async (action) => {
-      if (action === "keep") {
-        record = makeCleanup(
-          "retained",
-          { code: "USER_KEEP", message: "kept by the user" },
-          { sessionId: "s7", keep: true },
-        )
-        return { ok: true, state: { phase: "idle" }, cleanup: record }
-      }
-      if (action === "unkeep") {
-        record = makeCleanup(
-          "retained",
-          { code: "STILL_THERE", message: "worktree still present" },
-          { sessionId: "s7", keep: false },
-        )
-        return { ok: true, state: { phase: "idle" }, cleanup: record }
-      }
-      if (action === "cleanup") {
-        record = makeCleanup("removed", null, { sessionId: "s7" })
-        return { ok: true, state: { phase: "idle" }, cleanup: record }
-      }
-      return { ok: true, state: { phase: "idle" } }
-    },
-    () => ({ ok: true, records: [record] }),
+  const refused = fakeFetch({
+    status: 400,
+    json: async () => ({ ok: false, code: "SETTINGS_INVALID", error: "bad workspace" }),
+  })
+  await assert.rejects(
+    () => withGlobals({ fetch: refused.impl }, () => client.callEnforceQuota("bad")),
+    (error) => error.code === "SETTINGS_INVALID" && error.status === 400,
   )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  const first = render(React, Panel, {})
-  const cleanups = first.effects.map((effect) => effect())
-  await settle()
-  let tree = render(React, Panel, {}).tree
-  assert.deepEqual(buttonLabels(cleanupRows(tree)[0]), ["Retry cleanup", "Keep permanently", "Dismiss"])
-  buttonNamed(tree, "Keep permanently").props.onClick()
-  await settle()
-  assert.deepEqual(
-    host.calls.map((call) => [call.action, call.sessionId]),
-    [["keep", "s7"]],
-  )
-  assert.equal(host.lists.length, 2)
-  tree = render(React, Panel, {}).tree
-  const kept = findAll(tree, "span").find((span) => span.props.key === "status")
-  assert.equal(kept.children[0], "Worktree kept permanently")
-  assert.deepEqual(buttonLabels(tree), ["Allow cleanup", "Dismiss"])
-  buttonNamed(tree, "Allow cleanup").props.onClick()
-  await settle()
-  assert.deepEqual(
-    host.calls.map((call) => [call.action, call.sessionId]),
-    [
-      ["keep", "s7"],
-      ["unkeep", "s7"],
-    ],
-  )
-  tree = render(React, Panel, {}).tree
-  assert.deepEqual(buttonLabels(tree), ["Retry cleanup", "Keep permanently", "Dismiss"])
-  buttonNamed(tree, "Retry cleanup").props.onClick()
-  await settle()
-  assert.deepEqual(
-    host.calls.map((call) => [call.action, call.sessionId]),
-    [
-      ["keep", "s7"],
-      ["unkeep", "s7"],
-      ["cleanup", "s7"],
-    ],
-  )
-  assert.equal(render(React, Panel, {}).tree, null)
-  for (const cleanup of cleanups) cleanup?.()
 })
 
-test("the global cleanup panel sends dismiss for its record and hides once the list clears", async () => {
-  let records = [makeCleanup("pending", { code: "PENDING", message: "waiting" }, { sessionId: "s9" })]
-  const host = makeHost(
-    async (action) => {
-      if (action === "dismiss") {
-        records = []
-        return { ok: true, state: { phase: "idle" }, cleanup: null }
-      }
-      return { ok: true, state: { phase: "idle" } }
+test("the Worktrees tab shows the summary, filters rows by source workspace, and enforces quota", async () => {
+  const recordA = makeCleanup("archived", { code: "DIRTY", message: "worktree has changes" }, {
+    sessionId: "sA",
+    sourceSessionId: "sA",
+    sourceWorkspaceId: "w1",
+    phase: "archived",
+    remoteState: "present",
+    localState: "present",
+  })
+  const recordB = makeCleanup("removed", null, {
+    sessionId: "sB",
+    sourceSessionId: "sB",
+    sourceWorkspaceId: "w2",
+    phase: "removed",
+    remoteState: "removed",
+    localState: "present",
+  })
+  const host = makePageHost({
+    records: [recordA, recordB],
+    workspaces: [{ id: "w1", name: "Demo" }, { id: "w2", name: "Second" }],
+    space: makeSpace({
+      measuredAt: Date.UTC(2026, 0, 2, 3, 4, 5),
+      quotaGiB: 5,
+      quotaEnabled: true,
+      usedBytes: 1536,
+      usedLocalBytes: 2048,
+      localComplete: false,
+      overQuota: true,
+      counts: { total: 2, active: 0, archived: 1, pending: 1, retained: 0, blocked: 0, removed: 1, eligible: 1 },
+    }),
+    onEnforceQuota: async (workspaceId, h) => {
+      h.space = { ...h.space, overQuota: false, counts: { ...h.space.counts, pending: 0 } }
+      return { ok: true, result: { workspaceId, removed: ["sA"], retained: [], stoppedReason: null } }
     },
-    () => ({ ok: true, records }),
-  )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  const first = render(React, Panel, {})
-  const cleanups = first.effects.map((effect) => effect())
-  await settle()
-  const tree = render(React, Panel, {}).tree
-  assert.deepEqual(buttonLabels(tree), ["Retry cleanup", "Keep permanently", "Dismiss"])
-  buttonNamed(tree, "Dismiss").props.onClick()
-  await settle()
-  assert.deepEqual(
-    host.calls.map((call) => [call.action, call.sessionId]),
-    [["dismiss", "s9"]],
-  )
-  assert.equal(host.lists.length, 2)
-  assert.equal(render(React, Panel, {}).tree, null)
-  for (const cleanup of cleanups) cleanup?.()
-})
-
-test("a failed cleanup action keeps the panel and shows only a generic hint", async () => {
-  const secret = "secret-token-abc at /home/alice/private"
-  let mode = "throw"
-  const records = [
-    makeCleanup(
-      "retained",
-      { code: "STILL_THERE", message: "worktree still present" },
-      { sessionId: "s5" },
-    ),
-  ]
-  const host = makeHost(
-    async () => {
-      if (mode === "throw") throw new Error(secret)
-      return { ok: false, error: secret }
-    },
-    () => ({ ok: true, records }),
-  )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  const first = render(React, Panel, {})
-  const cleanups = first.effects.map((effect) => effect())
-  await settle()
-  for (const nextMode of ["throw", "refuse"]) {
-    mode = nextMode
-    const tree = render(React, Panel, {}).tree
-    buttonNamed(tree, "Retry cleanup").props.onClick()
-    await settle()
-    const failed = render(React, Panel, {}).tree
-    assert.ok(failed, "the panel stays while the record still owns the worktree")
-    const note = findAll(failed, "span").find(
-      (span) => span.props["data-remote-worktree-cleanup-error"] === "cleanup.actionFailed",
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    assert.equal(findAll(tree, "span").find((span) => span.props.key === "title").children[0], "Remote worktree")
+    assert.deepEqual(buttonLabels(tree), [
+      "Refresh",
+      "Worktrees",
+      "Settings",
+      "Enforce quota",
+      "Retry cleanup",
+      "Keep permanently",
+      "Dismiss",
+      "Restore worktree",
+      "Dismiss",
+    ])
+    const summary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.ok(summary)
+    const summaryText = treeText(summary)
+    assert.match(summaryText, /Pending: 1/)
+    assert.match(summaryText, /Retained: 0/)
+    assert.match(summaryText, /Blocked: 0/)
+    assert.match(summaryText, /Remote measured: 1\.50 KiB/)
+    assert.match(summaryText, /Local measured: 2\.00 KiB \(incomplete\)/)
+    assert.match(summaryText, /Measured at: 2026-01-02 03:04 UTC/)
+    assert.match(summaryText, /Quota: 5 GiB \(over quota\)/)
+    const filter = findAll(tree, "select").find((select) => select.props["data-remote-worktree-filter"] === "true")
+    assert.deepEqual(
+      filter.children.map((option) => [option.props.value, option.children[0]]),
+      [["", "All workspaces"], ["w1", "Demo"], ["w2", "Second"]],
     )
-    assert.ok(note, "a generic failure hint is shown")
-    assert.equal(note.children[0], "The cleanup request failed.")
-    assert.equal(treeText(failed).includes(secret), false, "the raw failure never reaches the UI")
-    assert.equal(findAll(failed, "button").every((button) => button.props.disabled === false), true)
-    assert.equal(cleanupRows(failed).length, 1)
+    assert.equal(filter.props.value, "")
+    assert.equal(pageRows(tree).length, 2)
+    const rowA = rowNode(tree, "sA")
+    assert.equal(rowA.props["data-remote-worktree-row"], "archived")
+    const rowAText = treeText(rowA)
+    assert.match(rowAText, /Source workspace: Demo/)
+    assert.match(rowAText, /Repository: \/work\/demo/)
+    assert.match(rowAText, /Branch: dsh\/0123456789ab/)
+    assert.match(rowAText, /Phase: Archived/)
+    assert.match(rowAText, /Remote: Present/)
+    assert.match(rowAText, /Local: Present/)
+    assert.match(rowAText, /Permanent keep: no/)
+    assert.match(rowAText, /Reason: worktree has changes/)
+    const rowB = rowNode(tree, "sB")
+    assert.match(treeText(rowB), /Source workspace: Second/)
+    assert.match(treeText(rowB), /Remote: Removed/)
+    assert.match(treeText(rowB), /Local: Present/)
+    assert.deepEqual(rowActions(rowA), [
+      ["cleanup", "Retry cleanup"],
+      ["keep", "Keep permanently"],
+      ["dismiss", "Dismiss"],
+    ])
+    assert.deepEqual(rowActions(rowB), [
+      ["restore", "Restore worktree"],
+      ["dismiss", "Dismiss"],
+    ])
+
+    filter.props.onChange({ target: { value: "w2" } })
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.spaces.at(-1), "w2")
+    assert.equal(host.events.reads.at(-1), "w2")
+    assert.equal(host.events.lists, 2)
+    assert.deepEqual(pageRows(tree).map((row) => row.props["data-remote-worktree-session"]), ["sB"])
+    assert.match(treeText(rowNode(tree, "sB")), /Source workspace: Second/)
+
+    pageButton(tree, "refresh").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.lists, 3)
+    assert.equal(host.events.spaces.at(-1), "w2")
+    const quotaButton = pageButton(tree, "enforce-quota")
+    assert.equal(quotaButton.props.disabled, false)
+    quotaButton.props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.quota.at(-1), "w2")
+    assert.equal(host.events.lists, 4)
+    const notice = findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"] === "page.quotaEnforced")
+    assert.ok(notice)
+    assert.equal(notice.children[0], "Quota cleanup finished.")
+    const updatedSummary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.match(treeText(updatedSummary), /Pending: 0/)
+    assert.doesNotMatch(treeText(updatedSummary), /over quota/)
+  } finally {
+    page.dispose()
   }
-  assert.deepEqual(
-    host.calls.map((call) => call.action),
-    ["cleanup", "cleanup"],
-  )
-  assert.equal(host.lists.length, 3)
-  for (const cleanup of cleanups) cleanup?.()
 })
 
-test("a failed cleanup list poll keeps the last records and shows a generic hint", async () => {
-  const secret = "secret-token-abc at /home/alice/private"
+test("worktree rows show their source workspace so equal-machine equal-repository records stay distinguishable", async () => {
+  const shared = {
+    repository: "/work/demo",
+    worktreePath: "/work/.dsh-worktrees/demo/0123456789ab",
+    branch: "dsh/0123456789ab",
+    machineId: "m1",
+    phase: "archived",
+    remoteState: "present",
+    localState: "present",
+  }
+  const host = makePageHost({
+    records: [
+      makeCleanup("archived", null, { ...shared, sessionId: "s-alpha", sourceSessionId: "s-alpha", sourceWorkspaceId: "w-alpha" }),
+      makeCleanup("archived", null, { ...shared, sessionId: "s-beta", sourceSessionId: "s-beta", sourceWorkspaceId: "w-beta" }),
+      makeCleanup("archived", null, { ...shared, sessionId: "s-unmapped", sourceSessionId: "s-unmapped", sourceWorkspaceId: "w-missing" }),
+      makeCleanup("archived", null, { ...shared, sessionId: "s-unknown", sourceSessionId: "s-unknown" }),
+    ],
+    workspaces: [{ id: "w-alpha", name: "Alpha" }, { id: "w-beta", name: "Beta" }],
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    const alpha = rowNode(tree, "s-alpha")
+    const beta = rowNode(tree, "s-beta")
+    assert.ok(alpha && beta)
+    assert.match(treeText(alpha), /Source workspace: Alpha/)
+    assert.match(treeText(beta), /Source workspace: Beta/)
+    assert.notEqual(treeText(alpha), treeText(beta))
+    const alphaTag = findAll(alpha, "span").find((span) => span.props.key === "workspace")
+    assert.equal(alphaTag.props["data-remote-worktree-row-workspace"], "w-alpha")
+    assert.match(treeText(rowNode(tree, "s-unmapped")), /Source workspace: w-missing/)
+    assert.match(treeText(rowNode(tree, "s-unknown")), /Source workspace: Unknown source workspace/)
+
+    const filter = findAll(tree, "select").find((node) => node.props["data-remote-worktree-filter"] === "true")
+    filter.props.onChange({ target: { value: "w-beta" } })
+    await settle()
+    tree = page.render()
+    assert.deepEqual(pageRows(tree).map((row) => row.props["data-remote-worktree-session"]), ["s-beta"])
+    assert.match(treeText(rowNode(tree, "s-beta")), /Source workspace: Beta/)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("worktree rows enable only the actions of their phase and flags", async () => {
+  const host = makePageHost({
+    file: makeSettingsFile({ global: { localMirrorCleanup: true }, workspaces: { "w-off": { localMirrorCleanup: false } } }),
+    records: [
+      makeCleanup("active", null, { sessionId: "s-active", sourceSessionId: "s-active", sourceWorkspaceId: "w-on", phase: "active", remoteState: "present", localState: "present" }),
+      makeCleanup("retained", { code: "DIRTY", message: "worktree has changes" }, { sessionId: "s-arch-keep", sourceSessionId: "s-arch-keep", sourceWorkspaceId: "w-on", phase: "archived", remoteState: "present", localState: "present", keep: true }),
+      makeCleanup("pending", null, { sessionId: "s-arch", sourceSessionId: "s-arch", sourceWorkspaceId: "w-on", phase: "archived", remoteState: "present", localState: "present" }),
+      makeCleanup("removed", null, { sessionId: "s-removed", sourceSessionId: "s-removed", sourceWorkspaceId: "w-on", phase: "removed", remoteState: "removed", localState: "present" }),
+      makeCleanup("removed", null, { sessionId: "s-removed-keep", sourceSessionId: "s-removed-keep", sourceWorkspaceId: "w-on", phase: "removed", remoteState: "removed", localState: "present", keep: true }),
+      makeCleanup("removed", null, { sessionId: "s-reclaimed", sourceSessionId: "s-reclaimed", sourceWorkspaceId: "w-on", phase: "removed", remoteState: "removed", localState: "not-applicable" }),
+      makeCleanup("removed", null, { sessionId: "s-off", sourceSessionId: "s-off", sourceWorkspaceId: "w-off", phase: "removed", remoteState: "removed", localState: "present" }),
+      makeCleanup("archived", null, { sessionId: "s-unknown", sourceSessionId: "s-unknown", sourceWorkspaceId: "w-unknown" }),
+    ],
+  })
+  const page = await mountPage(host)
+  try {
+    const tree = page.render()
+    assert.equal(pageRows(tree).length, 8)
+    const activeRow = rowNode(tree, "s-active")
+    assert.equal(activeRow.props["data-remote-worktree-row"], "active")
+    assert.match(treeText(activeRow), /Phase: Active/)
+    assert.deepEqual(rowActions(activeRow), [])
+
+    const archivedKeep = rowNode(tree, "s-arch-keep")
+    assert.equal(archivedKeep.props["data-remote-worktree-row"], "archived")
+    assert.match(treeText(archivedKeep), /Permanent keep: yes \(excluded from cleanup\)/)
+    assert.match(treeText(archivedKeep), /Reason: worktree has changes/)
+    assert.deepEqual(rowActions(archivedKeep), [["unkeep", "Allow cleanup"], ["dismiss", "Dismiss"]])
+
+    assert.deepEqual(rowActions(rowNode(tree, "s-arch")), [
+      ["cleanup", "Retry cleanup"],
+      ["keep", "Keep permanently"],
+      ["dismiss", "Dismiss"],
+    ])
+
+    const removed = rowNode(tree, "s-removed")
+    assert.equal(removed.props["data-remote-worktree-row"], "removed")
+    assert.match(treeText(removed), /Remote: Removed/)
+    assert.match(treeText(removed), /Local: Present/)
+    assert.match(treeText(removed), /Permanent keep: no/)
+    assert.deepEqual(rowActions(removed), [
+      ["restore", "Restore worktree"],
+      ["cleanup-local", "Clean local mirror"],
+      ["dismiss", "Dismiss"],
+    ])
+
+    const removedKeep = rowNode(tree, "s-removed-keep")
+    assert.match(treeText(removedKeep), /Permanent keep: yes \(excluded from cleanup\)/)
+    assert.deepEqual(rowActions(removedKeep), [["restore", "Restore worktree"], ["dismiss", "Dismiss"]])
+
+    const reclaimed = rowNode(tree, "s-reclaimed")
+    assert.match(treeText(reclaimed), /Local: Not applicable/)
+    assert.match(treeText(reclaimed), /Local cleanup complete/)
+    assert.deepEqual(rowActions(reclaimed), [["restore", "Restore worktree"], ["dismiss", "Dismiss"]])
+    assert.equal(findAll(reclaimed, "span").filter((span) => span.props["data-remote-worktree-local-reclaimed"] === "true").length, 1)
+    assert.equal(findAll(removed, "span").filter((span) => span.props["data-remote-worktree-local-reclaimed"] === "true").length, 0)
+
+    const off = rowNode(tree, "s-off")
+    assert.deepEqual(rowActions(off), [["restore", "Restore worktree"], ["dismiss", "Dismiss"]])
+
+    const unknown = rowNode(tree, "s-unknown")
+    assert.equal(unknown.props["data-remote-worktree-row"], "archived")
+    assert.match(treeText(unknown), /Remote: Unknown/)
+    assert.match(treeText(unknown), /Local: Unknown/)
+    assert.deepEqual(rowActions(unknown), [
+      ["cleanup", "Retry cleanup"],
+      ["keep", "Keep permanently"],
+      ["dismiss", "Dismiss"],
+    ])
+  } finally {
+    page.dispose()
+  }
+})
+
+test("worktree actions run one at a time, post the action, and refresh after it settles", async () => {
+  let releaseCall = null
+  const host = makePageHost({
+    records: [makeCleanup("pending", null, { sessionId: "s1", sourceSessionId: "s1", sourceWorkspaceId: "w1", phase: "archived", localState: "present" })],
+    onCall: () =>
+      new Promise((resolve) => {
+        releaseCall = () => resolve({ ok: true, state: { phase: "idle" } })
+      }),
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    const row = rowNode(tree, "s1")
+    const buttons = findAll(row, "button")
+    assert.deepEqual(buttons.map((button) => button.props["data-remote-worktree-action"]), ["cleanup", "keep", "dismiss"])
+    buttons[0].props.onClick()
+    buttons[1].props.onClick()
+    await settle(2)
+    assert.deepEqual(host.events.actions, [["cleanup", "s1", undefined]])
+    assert.equal(host.events.lists, 1)
+    tree = page.render()
+    assert.equal(pageButton(tree, "refresh").props.disabled, true)
+    assert.ok(findAll(rowNode(tree, "s1"), "button").every((button) => button.props.disabled === true))
+    releaseCall()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.lists, 2)
+    assert.equal(host.events.spaces.length, 2)
+    assert.equal(host.events.reads.length, 2)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"]), undefined)
+    assert.equal(pageButton(tree, "refresh").props.disabled, false)
+    host.events.actions.length = 0
+    const keep = findAll(rowNode(tree, "s1"), "button").find((button) => button.props["data-remote-worktree-action"] === "keep")
+    keep.props.onClick()
+    await settle(2)
+    assert.deepEqual(host.events.actions, [["keep", "s1", undefined]])
+    releaseCall()
+    await settle()
+    assert.equal(host.events.lists, 3)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("failed worktree actions show a generic error and still refresh", async () => {
+  let mode = 0
+  const host = makePageHost({
+    records: [makeCleanup("pending", null, { sessionId: "s1", sourceSessionId: "s1", sourceWorkspaceId: "w1" })],
+    onCall: async () => {
+      if (mode === 0) throw new Error("SECRET upstream detail")
+      return { ok: false, error: "SECRET refusal detail" }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    const clickCleanup = () =>
+      findAll(rowNode(tree, "s1"), "button").find((button) => button.props["data-remote-worktree-action"] === "cleanup").props.onClick()
+    clickCleanup()
+    await settle()
+    tree = page.render()
+    let error = findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"] === "page.actionFailed")
+    assert.ok(error)
+    assert.equal(error.children[0], "The worktree request failed.")
+    assert.doesNotMatch(treeText(tree), /SECRET/)
+    assert.equal(host.events.lists, 2)
+    mode = 1
+    clickCleanup()
+    await settle()
+    tree = page.render()
+    error = findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"] === "page.actionFailed")
+    assert.ok(error)
+    assert.equal(error.children[0], "The worktree request failed.")
+    assert.doesNotMatch(treeText(tree), /SECRET/)
+    assert.equal(host.events.actions.length, 2)
+    assert.equal(host.events.lists, 3)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("the quota action is disabled without a quota and reports failures cleanly", async () => {
+  const disabledPage = await mountPage(makePageHost())
+  try {
+    const tree = disabledPage.render()
+    assert.equal(pageButton(tree, "enforce-quota").props.disabled, true)
+  } finally {
+    disabledPage.dispose()
+  }
+
   let fail = false
-  const records = [
-    makeCleanup(
-      "retained",
-      { code: "STILL_THERE", message: "worktree still present" },
-      { sessionId: "s6" },
-    ),
-  ]
-  const host = makeHost(
-    () => ({ ok: true, state: { phase: "idle" } }),
-    () => {
-      if (fail) throw new Error(secret)
-      return { ok: true, records }
+  const host = makePageHost({
+    space: makeSpace({ quotaEnabled: true, quotaGiB: 1 }),
+    onEnforceQuota: async () => {
+      if (fail) throw new Error("quota secret")
+      return { ok: true, result: {} }
     },
-  )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  let poll = null
-  await withGlobals(
-    {
-      setInterval: (fn) => {
-        poll = fn
-        return 0
-      },
-      clearInterval: () => undefined,
-    },
-    async () => {
-      const first = render(React, Panel, {})
-      const cleanups = first.effects.map((effect) => effect())
-      await settle()
-      assert.ok(render(React, Panel, {}).tree)
-      fail = true
-      poll()
-      await settle()
-      const tree = render(React, Panel, {}).tree
-      assert.ok(tree, "the panel keeps its last known records")
-      const note = findAll(tree, "span").find(
-        (span) => span.props["data-remote-worktree-cleanup-error"] === "cleanup.listFailed",
-      )
-      assert.ok(note)
-      assert.equal(note.children[0], "Could not refresh the cleanup list.")
-      assert.equal(treeText(tree).includes(secret), false)
-      assert.equal(cleanupRows(tree).length, 1)
-      fail = false
-      poll()
-      await settle()
-      const recovered = render(React, Panel, {}).tree
-      assert.equal(
-        findAll(recovered, "span").find((span) => span.props["data-remote-worktree-cleanup-error"]),
-        undefined,
-      )
-      for (const cleanup of cleanups) cleanup?.()
-    },
-  )
-})
-
-test("the global cleanup actions run one at a time and polls wait for the action", async () => {
-  let open
-  const held = new Promise((resolve) => {
-    open = resolve
   })
-  let record = makeCleanup(
-    "retained",
-    { code: "STILL_THERE", message: "worktree still present" },
-    { sessionId: "s8" },
-  )
-  const host = makeHost(
-    async (action) => {
-      if (action === "cleanup") {
-        await held
-        record = makeCleanup("removed", null, { sessionId: "s8" })
-        return { ok: true, state: { phase: "idle" }, cleanup: record }
-      }
-      return { ok: true, state: { phase: "idle" }, cleanup: record }
-    },
-    () => ({ ok: true, records: [record] }),
-  )
-  const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  let poll = null
-  await withGlobals(
-    {
-      setInterval: (fn) => {
-        poll = fn
-        return 0
-      },
-      clearInterval: () => undefined,
-    },
-    async () => {
-      const first = render(React, Panel, {})
-      const cleanups = first.effects.map((effect) => effect())
-      await settle()
-      const ready = render(React, Panel, {}).tree
-      buttonNamed(ready, "Retry cleanup").props.onClick()
-      const busyTree = render(React, Panel, {}).tree
-      assert.equal(findAll(busyTree, "button").every((button) => button.props.disabled === true), true)
-      buttonNamed(busyTree, "Dismiss").props.onClick()
-      poll()
-      await settle()
-      assert.deepEqual(
-        host.calls.map((call) => call.action),
-        ["cleanup"],
-      )
-      assert.equal(host.lists.length, 1)
-      open()
-      await settle()
-      assert.deepEqual(
-        host.calls.map((call) => call.action),
-        ["cleanup"],
-      )
-      assert.equal(host.lists.length, 2)
-      assert.equal(render(React, Panel, {}).tree, null)
-      for (const cleanup of cleanups) cleanup?.()
-    },
-  )
-})
-
-test("an action claimed while a poll is in flight publishes busy once and refuses a queued second action", async () => {
-  let releasePoll
-  const pollGate = new Promise((resolve) => {
-    releasePoll = resolve
-  })
-  let pollCalls = 0
-  const records = [
-    makeCleanup(
-      "retained",
-      { code: "STILL_THERE", message: "worktree still present" },
-      { sessionId: "s1" },
-    ),
-  ]
-  const host = makeHost(
-    async () => ({ ok: true, state: { phase: "idle" } }),
-    async () => {
-      pollCalls += 1
-      if (pollCalls === 1) await pollGate
-      return { ok: true, records }
-    },
-  )
-  const controller = client.createCleanupController(host)
-  const observed = []
-  const unsubscribe = controller.subscribe(() => observed.push(controller.get()))
-  const heldPoll = controller.poll()
-  assert.equal(host.lists.length, 1, "the poll is held open")
-  const first = controller.act("cleanup", "s1")
-  assert.equal(controller.get().busy, true, "busy is published synchronously when the action is accepted")
-  assert.equal(observed[observed.length - 1].busy, true)
-  const second = controller.act("keep", "s1")
-  const third = controller.act("dismiss", "s1")
-  const fourth = controller.act("unkeep", "s1")
-  assert.equal(controller.get().busy, true)
-  assert.equal((await second).ok, false, "a second click while busy is refused")
-  assert.equal((await third).ok, false, "a third click while busy is refused")
-  assert.equal((await fourth).ok, false, "an unkeep click while busy is refused")
-  assert.equal(host.calls.length, 0, "no queued action has reached the Host while the poll is held")
-  assert.equal(host.lists.length, 1, "busy blocks additional polls until the action settles")
-  releasePoll()
-  await heldPoll
-  const answer = await first
-  assert.deepEqual(answer, { ok: true, state: { phase: "idle" } })
-  assert.deepEqual(
-    host.calls.map((call) => [call.action, call.sessionId]),
-    [["cleanup", "s1"]],
-    "exactly one accepted action reaches the Host",
-  )
-  assert.equal(host.lists.length, 2, "the accepted action refreshes the list after it settles")
-  assert.equal(controller.get().busy, false)
-  assert.equal(controller.get().error, null)
-  assert.equal(observed[observed.length - 1].busy, false)
-  unsubscribe()
-})
-
-test("the global cleanup panel renders its labels through the Locale translator", async () => {
-  const dictionary = {
-    "cleanup.panelTitle": "工作树清理",
-    "cleanup.keptPermanently": "工作树已永久保留",
-    "action.unkeep": "允许清理",
-    "action.dismiss": "忽略",
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    assert.equal(pageButton(tree, "enforce-quota").props.disabled, false)
+    fail = true
+    pageButton(tree, "enforce-quota").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.quota.at(-1), null)
+    const error = findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"] === "page.actionFailed")
+    assert.ok(error)
+    assert.equal(error.children[0], "The worktree request failed.")
+    assert.doesNotMatch(treeText(tree), /quota secret/)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"]), undefined)
+    assert.equal(host.events.lists, 2)
+  } finally {
+    page.dispose()
   }
-  const translateZh = (key) => dictionary[key] ?? key
-  const records = [
-    makeCleanup(
-      "retained",
-      { code: "USER_KEEP", message: "kept by the user" },
-      { sessionId: "s3", keep: true },
-    ),
-  ]
-  const host = makeHost(
-    () => ({ ok: true }),
-    () => ({ ok: true, records }),
-  )
+})
+
+test("the Worktrees tab shows clear errors when the list or summary cannot be read", async () => {
+  const host = makePageHost({
+    onList: async () => { throw new Error("list down") },
+    onSpace: async () => { throw new Error("space down") },
+  })
+  const page = await mountPage(host)
+  try {
+    const tree = page.render()
+    const cleanupError = findAll(tree, "span").find((node) => node.props["data-remote-worktree-cleanup-error"] === "page.cleanupFailed")
+    assert.ok(cleanupError)
+    assert.equal(cleanupError.children[0], "Could not refresh the worktree list.")
+    const spaceError = findAll(tree, "span").find((node) => node.props["data-remote-worktree-space-error"] === "page.spaceFailed")
+    assert.ok(spaceError)
+    assert.equal(spaceError.children[0], "Could not refresh the worktree summary.")
+    assert.equal(findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"]), undefined)
+    assert.equal(pageRows(tree).length, 0)
+    assert.equal(pageButton(tree, "refresh").props.disabled, false)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-loading"]), undefined)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("the page shows a loading state while the first read is in flight and an empty state afterwards", async () => {
+  let releaseList = null
+  const host = makePageHost({ records: [makeCleanup("pending", null, { sessionId: "s1", sourceSessionId: "s1" })] })
+  host.listCleanup = () => new Promise((resolve) => { releaseList = () => resolve({ ok: true, records: host.records }) })
   const React = makeReact()
-  const Panel = client.createCleanupOverlay(React, host)
-  const first = render(React, Panel, { t: translateZh })
+  const Page = client.createSettingsPage(React, host)
+  const initial = render(React, Page, {})
+  const disposers = initial.effects.map((effect) => effect())
+  try {
+    await settle(2)
+    let tree = render(React, Page, {}).tree
+    const loading = findAll(tree, "span").find((node) => node.props["data-remote-worktree-loading"] === "true")
+    assert.ok(loading)
+    assert.equal(loading.children[0], "Loading worktree list…")
+    assert.equal(pageButton(tree, "refresh").props.disabled, true)
+    assert.equal(pageRows(tree).length, 0)
+    releaseList()
+    await settle()
+    tree = render(React, Page, {}).tree
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-loading"]), undefined)
+    assert.equal(pageRows(tree).length, 1)
+    assert.equal(pageButton(tree, "refresh").props.disabled, false)
+  } finally {
+    for (const dispose of disposers) dispose?.()
+  }
+
+  const emptyPage = await mountPage(makePageHost())
+  try {
+    const tree = emptyPage.render()
+    const empty = findAll(tree, "span").find((node) => node.props["data-remote-worktree-empty"] === "true")
+    assert.ok(empty)
+    assert.equal(empty.children[0], "No worktrees are recorded yet.")
+    const emptyHint = findAll(tree, "span").find((node) => node.props["data-remote-worktree-empty-hint"] === "true")
+    assert.ok(emptyHint)
+    assert.equal(emptyHint.children[0], "Records appear after a Session creates or archives a remote worktree.")
+    assert.equal(pageRows(tree).length, 0)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-filter-empty"] === "true"), undefined)
+  } finally {
+    emptyPage.dispose()
+  }
+})
+
+test("the page shows a filter empty state when records exist but the filter matches none", async () => {
+  const host = makePageHost({
+    workspaces: [{ id: "w1", name: "Demo" }, { id: "w2", name: "Second" }],
+    records: [makeCleanup("pending", null, { sessionId: "s1", sourceSessionId: "s1", sourceWorkspaceId: "w1" })],
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    assert.equal(pageRows(tree).length, 1)
+    const filter = findAll(tree, "select").find((node) => node.props["data-remote-worktree-filter"] === "true")
+    filter.props.onChange({ target: { value: "w2" } })
+    await settle()
+    tree = page.render()
+    assert.equal(pageRows(tree).length, 0)
+    const filterEmpty = findAll(tree, "span").find((node) => node.props["data-remote-worktree-filter-empty"] === "true")
+    assert.ok(filterEmpty)
+    assert.equal(filterEmpty.children[0], "No records match the current filter.")
+    const filterEmptyHint = findAll(tree, "span").find((node) => node.props["data-remote-worktree-filter-empty-hint"] === "true")
+    assert.ok(filterEmptyHint)
+    assert.equal(filterEmptyHint.children[0], "Switch the source workspace filter to see other records.")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-empty"] === "true"), undefined)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("the page controller keeps one snapshot while nothing changes and runs one refresh at a time", async () => {
+  let lists = 0
+  let releaseList = null
+  const host = makePageHost({ records: [makeCleanup("pending", null, { sessionId: "s1", sourceSessionId: "s1" })] })
+  host.listCleanup = () => {
+    lists += 1
+    return new Promise((resolve) => {
+      releaseList = () => resolve({ ok: true, records: host.records })
+    })
+  }
+  const controller = client.createPageController(host)
+  assert.equal(controller.get().loaded, false)
+  const first = controller.refresh("w1")
+  const second = controller.refresh("w2")
+  assert.equal(first, second)
+  await settle(2)
+  assert.equal(controller.get().busy, "load")
+  assert.equal(lists, 1)
+  const before = controller.get()
+  assert.equal(controller.get(), before)
+  releaseList()
+  await settle()
+  const loaded = controller.get()
+  assert.equal(loaded.loaded, true)
+  assert.equal(loaded.busy, null)
+  assert.equal(loaded.workspaceFilter, "w1")
+  assert.equal(loaded.settingsError, null)
+  assert.equal(loaded.cleanup.length, 1)
+  assert.equal(host.events.spaces.at(-1), "w1")
+  assert.equal(host.events.reads.at(-1), "w1")
+  assert.equal(controller.get(), loaded)
+})
+
+test("the Settings tab edits global settings and saves with the expected revision", async () => {
+  const host = makePageHost({
+    onSave: async (body, h) => {
+      h.file = makeSettingsFile({
+        revision: h.file.revision + 1,
+        global: { ...h.file.global, ...(body.patch ?? {}) },
+        workspaces: h.file.workspaces,
+      })
+      return {
+        ok: true,
+        file: h.file,
+        workspaces: h.workspaces,
+        defaults: h.defaults,
+        resolved: { settings: h.file.global, scope: "global" },
+      }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    const scope = findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-scope"] === "true")
+    assert.ok(scope)
+    assert.equal(scope.props.value, "global")
+    const saveButton = () => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    assert.equal(saveButton().children[0], "Save settings")
+    assert.equal(saveButton().props.disabled, true)
+    const revisionSpan = findAll(tree, "span").find((node) => node.props["data-remote-worktree-revision"] !== undefined)
+    assert.equal(revisionSpan.props["data-remote-worktree-revision"], "3")
+    assert.match(treeText(revisionSpan), /Revision: 3/)
+    assert.equal(fieldInput(tree, "sshAlias").props.type, "text")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "")
+    assert.equal(fieldInput(tree, "baseBranch").props.value, "")
+    assert.equal(fieldInput(tree, "quotaGiB").props.type, "number")
+    assert.equal(fieldInput(tree, "quotaGiB").props.value, "0")
+    assert.equal(fieldInput(tree, "archiveCleanup").props.checked, true)
+    assert.equal(fieldInput(tree, "submodules").props.checked, false)
+    assert.equal(fieldInput(tree, "localMirrorCleanup").props.checked, false)
+    assert.equal(fieldInput(tree, "executionMode").props.value, "auto")
+    assert.deepEqual(
+      fieldInput(tree, "executionMode").children.map((option) => [option.props.value, option.children[0]]),
+      [["auto", "Auto"], ["dsh-remote", "dsh-remote"], ["ssh", "SSH"]],
+    )
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"]), undefined)
+    assert.equal(fieldNode(tree, "sshAlias").children[0].children[0], "SSH alias")
+
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(saveButton().props.disabled, false)
+    saveButton().props.onClick()
+    await settle()
+    tree = page.render()
+    assert.deepEqual(host.events.saves, [{ scope: "global", patch: { sshAlias: "prod" }, expectedRevision: 3 }])
+    const notice = findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"] === "settings.saved")
+    assert.ok(notice)
+    assert.equal(notice.children[0], "Worktree settings saved.")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(saveButton().props.disabled, true)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-revision"]).props["data-remote-worktree-revision"], "4")
+    assert.equal(host.events.reads.length, 1)
+    assert.equal(host.events.spaces.length, 2)
+
+    fieldInput(tree, "quotaGiB").props.onChange({ target: { value: "-1" } })
+    tree = page.render()
+    saveButton().props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.saves.length, 1)
+    const formError = findAll(tree, "span").find((node) => node.props["data-remote-worktree-form-error"] === "settings.invalidNumber")
+    assert.ok(formError)
+    assert.equal(formError.children[0], "Quota must be a non-negative whole number of GiB.")
+    assert.equal(fieldInput(tree, "quotaGiB").props.value, "-1")
+
+    fieldInput(tree, "quotaGiB").props.onChange({ target: { value: "12" } })
+    tree = page.render()
+    fieldInput(tree, "executionMode").props.onChange({ target: { value: "ssh" } })
+    tree = page.render()
+    fieldInput(tree, "archiveCleanup").props.onChange({ target: { checked: false } })
+    tree = page.render()
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-form-error"]), undefined)
+    saveButton().props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.saves.length, 2)
+    assert.deepEqual(host.events.saves[1], {
+      scope: "global",
+      patch: { quotaGiB: 12, executionMode: "ssh", archiveCleanup: false },
+      expectedRevision: 4,
+    })
+    assert.equal(fieldInput(tree, "quotaGiB").props.value, "12")
+    assert.equal(fieldInput(tree, "executionMode").props.value, "ssh")
+    assert.equal(fieldInput(tree, "archiveCleanup").props.checked, false)
+    assert.equal(saveButton().props.disabled, true)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-revision"]).props["data-remote-worktree-revision"], "5")
+  } finally {
+    page.dispose()
+  }
+})
+
+test("workspace settings show inherited and overridden fields, save overrides, and inherit them back", async () => {
+  const host = makePageHost({
+    file: makeSettingsFile({
+      global: { sshAlias: "prod", baseBranch: "main" },
+      workspaces: { w1: { sshAlias: "lab", localMirrorCleanup: true } },
+    }),
+    workspaces: [{ id: "w1", name: "Demo" }, { id: "w2", name: "Second" }],
+    resolved: {
+      w1: { executionMode: "ssh", sshAlias: "lab", submodules: false, baseBranch: "main", archiveCleanup: true, quotaGiB: 0, localMirrorCleanup: true, localMirrorQuotaGiB: 0 },
+      w2: { executionMode: "auto", sshAlias: "prod", submodules: false, baseBranch: "main", archiveCleanup: true, quotaGiB: 0, localMirrorCleanup: false, localMirrorQuotaGiB: 0 },
+    },
+    onSave: async (body, h) => {
+      const layers = { ...h.file.workspaces }
+      if (Array.isArray(body.clear)) {
+        const layer = { ...(layers[body.workspaceId] ?? {}) }
+        for (const key of body.clear) delete layer[key]
+        layers[body.workspaceId] = layer
+        if (body.workspaceId === "w1" && body.clear.includes("sshAlias")) h.resolved.w1 = { ...h.resolved.w1, sshAlias: "prod" }
+      } else {
+        layers[body.workspaceId] = { ...(layers[body.workspaceId] ?? {}), ...body.patch }
+        if (body.workspaceId === "w1") h.resolved.w1 = { ...h.resolved.w1, ...body.patch }
+      }
+      h.file = makeSettingsFile({ revision: h.file.revision + 1, global: h.file.global, workspaces: layers })
+      return {
+        ok: true,
+        file: h.file,
+        workspaces: h.workspaces,
+        defaults: h.defaults,
+        resolved: { settings: h.resolved[body.workspaceId] ?? h.file.global, scope: "workspace" },
+      }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    const scopeSelect = () => findAll(page.render(), "select").find((select) => select.props["data-remote-worktree-settings-scope"] === "true")
+    scopeSelect().props.onChange({ target: { value: "workspace" } })
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.reads.at(-1), "w1")
+    const workspaceSelect = findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-workspace"] === "true")
+    assert.deepEqual(
+      workspaceSelect.children.map((option) => [option.props.value, option.children[0]]),
+      [["w1", "Demo"], ["w2", "Second"]],
+    )
+    assert.equal(workspaceSelect.props.value, "w1")
+    const stateOf = (name) =>
+      findAll(fieldNode(page.render(), name), "span").find((span) => span.props["data-remote-worktree-field-state"] !== undefined)
+    assert.equal(stateOf("sshAlias").props["data-remote-worktree-field-state"], "overridden")
+    assert.equal(treeText(stateOf("sshAlias")), "Overridden")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "lab")
+    assert.equal(stateOf("baseBranch").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(fieldInput(tree, "baseBranch").props.value, "main")
+    assert.equal(stateOf("localMirrorCleanup").props["data-remote-worktree-field-state"], "overridden")
+    assert.equal(fieldInput(tree, "localMirrorCleanup").props.checked, true)
+    assert.equal(stateOf("executionMode").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(fieldInput(tree, "executionMode").props.value, "ssh")
+    const inheritButton = (name) => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-inherit"] === name)
+    assert.ok(inheritButton("sshAlias"))
+    assert.equal(inheritButton("baseBranch"), undefined)
+    const saveButton = () => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    assert.equal(saveButton().children[0], "Save overrides")
+    assert.equal(saveButton().props.disabled, true)
+
+    fieldInput(tree, "baseBranch").props.onChange({ target: { value: "release" } })
+    tree = page.render()
+    saveButton().props.onClick()
+    await settle()
+    tree = page.render()
+    assert.deepEqual(host.events.saves[0], {
+      scope: "workspace",
+      workspaceId: "w1",
+      patch: { baseBranch: "release" },
+      expectedRevision: 3,
+    })
+    assert.equal(stateOf("baseBranch").props["data-remote-worktree-field-state"], "overridden")
+    assert.equal(fieldInput(tree, "baseBranch").props.value, "release")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"] === "settings.saved").children[0], "Worktree settings saved.")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-revision"]).props["data-remote-worktree-revision"], "4")
+
+    inheritButton("sshAlias").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.deepEqual(host.events.saves[1], {
+      scope: "workspace",
+      workspaceId: "w1",
+      clear: ["sshAlias"],
+      expectedRevision: 4,
+    })
+    assert.equal(stateOf("sshAlias").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(inheritButton("sshAlias"), undefined)
+
+    const workspaceSelect2 = findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-workspace"] === "true")
+    workspaceSelect2.props.onChange({ target: { value: "w2" } })
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.reads.at(-1), "w2")
+    assert.equal(stateOf("sshAlias").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(fieldInput(tree, "executionMode").props.value, "auto")
+    assert.equal(fieldInput(tree, "localMirrorCleanup").props.checked, false)
+
+    scopeSelect().props.onChange({ target: { value: "global" } })
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(fieldInput(tree, "baseBranch").props.value, "main")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-field-state"]), undefined)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("workspace settings block saving when no workspace is available", async () => {
+  const host = makePageHost({ workspaces: [] })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-scope"] === "true").props.onChange({ target: { value: "workspace" } })
+    tree = page.render()
+    assert.equal(findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-workspace"]), undefined)
+    const empty = findAll(tree, "span").find((node) => node.props["data-remote-worktree-no-workspace"] === "true")
+    assert.ok(empty)
+    assert.equal(empty.children[0], "No workspace is available for workspace settings.")
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+    tree = page.render()
+    const save = findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    assert.equal(save.props.disabled, true)
+    assert.equal(host.events.saves.length, 0)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("a settings conflict keeps the draft and reloads the latest settings", async () => {
+  let attempts = 0
+  const host = makePageHost({
+    onSave: async (body, h) => {
+      attempts += 1
+      if (attempts === 1) {
+        h.file = makeSettingsFile({ revision: 4, global: { sshAlias: "fresh", baseBranch: "release" } })
+        throw codedError("SETTINGS_CONFLICT", "revision mismatch")
+      }
+      h.file = makeSettingsFile({ revision: h.file.revision + 1, global: { ...h.file.global, ...(body.patch ?? {}) } })
+      return { ok: true, file: h.file, workspaces: h.workspaces, defaults: h.defaults, resolved: { settings: h.file.global, scope: "global" } }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+    tree = page.render()
+    findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.reads.length, 2)
+    assert.equal(host.events.reads.at(-1), null)
+    const notice = findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"] === "settings.conflict")
+    assert.ok(notice)
+    assert.equal(notice.props["data-remote-worktree-conflict"], "true")
+    assert.equal(notice.children[0], "The settings changed since this page read them. Your draft is kept; the latest settings were loaded.")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"]), undefined)
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-revision"]).props["data-remote-worktree-revision"], "4")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(fieldInput(tree, "baseBranch").props.value, "release")
+    const saveButton = () => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    assert.equal(saveButton().props.disabled, false)
+    saveButton().props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.saves.length, 2)
+    assert.deepEqual(host.events.saves[1], { scope: "global", patch: { sshAlias: "prod" }, expectedRevision: 4 })
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(fieldInput(tree, "baseBranch").props.value, "release")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"] === "settings.saved").children[0], "Worktree settings saved.")
+  } finally {
+    page.dispose()
+  }
+})
+
+test("unavailable, damaged, and unreadable settings block editing without overwriting", async () => {
+  for (const [code, kind, text] of [
+    ["SETTINGS_UNAVAILABLE", "unavailable", "The worktree settings are unavailable; settings cannot be read or changed."],
+    ["SETTINGS_CORRUPT", "corrupt", "The worktree settings file is damaged; it is not overwritten. Fix the file before editing settings."],
+    [null, "failed", "Could not load the worktree settings."],
+  ]) {
+    const host = makePageHost({
+      onReadSettings: async () => {
+        throw code ? codedError(code, "raw host detail") : new Error("raw host detail")
+      },
+    })
+    const page = await mountPage(host)
+    try {
+      let tree = page.render()
+      tabButton(tree, "settings").props.onClick()
+      tree = page.render()
+      const blocked = findAll(tree, "div").find((node) => node.props["data-remote-worktree-settings-blocked"])
+      assert.ok(blocked, "settings blocked for " + String(code))
+      assert.equal(blocked.props["data-remote-worktree-settings-blocked"], kind)
+      assert.equal(blocked.props.role, "alert")
+      assert.equal(blocked.children[0], text)
+      assert.equal(findAll(tree, "input").length, 0)
+      assert.equal(findAll(tree, "select").length, 0)
+      assert.equal(findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"]), undefined)
+      assert.equal(host.events.saves.length, 0)
+      assert.equal(host.file.revision, 3)
+      assert.doesNotMatch(treeText(tree), /raw host detail/)
+    } finally {
+      page.dispose()
+    }
+  }
+})
+
+test("a settings save reports invalid and failed writes and keeps the draft", async () => {
+  let mode = "invalid"
+  const host = makePageHost({
+    onSave: async () => {
+      if (mode === "invalid") throw codedError("SETTINGS_INVALID", "raw invalid")
+      throw new Error("raw save detail")
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+    tree = page.render()
+    findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true").props.onClick()
+    await settle()
+    tree = page.render()
+    let error = findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"] === "settings.invalid")
+    assert.ok(error)
+    assert.equal(error.children[0], "The worktree settings contain an unsupported or invalid value.")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.doesNotMatch(treeText(tree), /raw invalid/)
+    mode = "failed"
+    findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true").props.onClick()
+    await settle()
+    tree = page.render()
+    error = findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"] === "settings.saveFailed")
+    assert.ok(error)
+    assert.equal(error.children[0], "Could not save the worktree settings.")
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.doesNotMatch(treeText(tree), /raw save detail/)
+    assert.equal(host.events.saves.length, 2)
+    assert.equal(host.file.revision, 3)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("a settings save that hits a blocked or damaged file stops editing", async () => {
+  for (const [code, kind] of [
+    ["SETTINGS_UNAVAILABLE", "unavailable"],
+    ["SETTINGS_CORRUPT", "corrupt"],
+  ]) {
+    const host = makePageHost({ onSave: async () => { throw codedError(code, "raw") } })
+    const page = await mountPage(host)
+    try {
+      let tree = page.render()
+      tabButton(tree, "settings").props.onClick()
+      tree = page.render()
+      fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+      tree = page.render()
+      findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true").props.onClick()
+      await settle()
+      tree = page.render()
+      const blocked = findAll(tree, "div").find((node) => node.props["data-remote-worktree-settings-blocked"])
+      assert.ok(blocked)
+      assert.equal(blocked.props["data-remote-worktree-settings-blocked"], kind)
+      assert.equal(findAll(tree, "input").length, 0)
+      assert.equal(findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"]), undefined)
+      assert.equal(host.file.revision, 3)
+    } finally {
+      page.dispose()
+    }
+  }
+})
+
+test("saving settings runs one write at a time and clears the draft on success", async () => {
+  let releaseSave = null
+  const host = makePageHost({
+    onSave: (body, h) => new Promise((resolve) => {
+      releaseSave = () => {
+        h.file = makeSettingsFile({ revision: 4, global: { ...h.file.global, ...(body.patch ?? {}) } })
+        resolve({ ok: true, file: h.file, workspaces: h.workspaces, defaults: h.defaults, resolved: { settings: h.file.global, scope: "global" } })
+      }
+    }),
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+    tree = page.render()
+    const save = findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    save.props.onClick()
+    await settle(2)
+    tree = page.render()
+    assert.equal(host.events.saves.length, 1)
+    const busySave = findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    assert.equal(busySave.props.disabled, true)
+    assert.equal(fieldInput(tree, "sshAlias").props.disabled, true)
+    busySave.props.onClick()
+    await settle(2)
+    assert.equal(host.events.saves.length, 1)
+    releaseSave()
+    await settle()
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(fieldInput(tree, "sshAlias").props.disabled, false)
+    assert.equal(findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true").props.disabled, true)
+    assert.equal(host.events.saves.length, 1)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("the settings page renders all new copy in Chinese", async () => {
+  const React = makeReact()
+  let zh = null
+  const locale = {
+    register(namespace, dict) { zh = dict.zh },
+    bind() { return (key) => zh?.[key] ?? key },
+  }
+  const module = registered.factory(() => React)
+  module.apply({
+    conversation: { blocks: makeBlocks() },
+    locale,
+    get(name) { return name === "locale" ? locale : undefined },
+    effect(fn) { return fn() },
+    slots: { inject(owner, register) { return register() }, register() { return () => undefined } },
+  })
+  assert.ok(zh)
+  const translateZh = (key) => zh[key] ?? key
+  const host = makePageHost({
+    records: [makeCleanup("retained", { code: "STILL_THERE", message: "worktree still present" }, { keep: true })],
+    file: makeSettingsFile({ workspaces: { w1: { sshAlias: "staging" } } }),
+  })
+  const Page = client.createSettingsPage(React, host)
+  const first = render(React, Page, { t: translateZh })
   const cleanups = first.effects.map((effect) => effect())
   await settle()
-  const tree = render(React, Panel, { t: translateZh }).tree
-  const title = findAll(tree, "span").find((span) => span.props.key === "panel-title")
-  assert.equal(title.children[0], "工作树清理")
-  const status = findAll(tree, "span").find((span) => span.props.key === "status")
-  assert.equal(status.children[0], "工作树已永久保留")
-  assert.deepEqual(buttonLabels(tree), ["允许清理", "忽略"])
-  for (const cleanup of cleanups) cleanup?.()
+  try {
+    let tree = render(React, Page, { t: translateZh }).tree
+    assert.equal(findAll(tree, "span").find((span) => span.props.key === "title").children[0], "远程工作树")
+    assert.equal(findAll(tree, "span").find((span) => span.props["data-remote-worktree-description"] === "true").children[0], "查看远程工作树及其清理状态，并管理控制它们的设置。")
+    assert.deepEqual(buttonLabels(tree).filter((label) => ["刷新", "工作树", "设置", "执行配额清理"].includes(label)).slice(0, 4), ["刷新", "工作树", "设置", "执行配额清理"])
+    assert.ok(buttonNamed(tree, "执行配额清理"))
+    const text = treeText(tree)
+    for (const phrase of [
+      "来源工作区", "全部工作区", "待处理", "远端已测", "本地已测", "测量时间", "配额",
+      "仓库", "分支", "阶段", "远端", "本地", "永久保留", "原因", "已归档", "未知", "未知来源工作区",
+    ]) assert.ok(text.includes(phrase), "Chinese worktrees page shows " + phrase)
+    assert.ok(text.includes("配额: 未启用"))
+    assert.ok(text.includes("在设置中将保留配额设为大于 0 即可启用配额清理。"))
+    assert.ok(text.includes("本地镜像配额: 未启用"))
+    assert.ok(text.includes("在设置中将本地镜像配额设为大于 0 即可自动清理本地镜像。"))
+    assert.equal(pageButton(tree, "enforce-quota").props.title, "在设置中启用配额后可用。")
+    assert.equal(buttonNamed(tree, "忽略").props.title, "将此记录的清理提示标记为已忽略；不会删除工作树或文件。")
+    assert.ok(buttonNamed(tree, "允许清理"))
+    assert.ok(buttonNamed(tree, "忽略"))
+    tabButton(tree, "settings").props.onClick()
+    tree = render(React, Page, { t: translateZh }).tree
+    const settingsText = treeText(tree)
+    for (const phrase of [
+      "范围", "全局", "工作区", "版本", "归档后清理", "保留配额（GiB）", "清理本地镜像",
+      "基础分支", "子模块", "执行方式", "SSH 别名",
+    ]) assert.ok(settingsText.includes(phrase), "Chinese settings page shows " + phrase)
+    for (const phrase of [
+      "应用范围", "所有工作区（全局）", "单个工作区", "清理与空间", "创建方式", "通常保持默认即可。", "用于检测同时修改。",
+      "归档后自动清理远端工作树；关闭后归档时不会自动清理，但启用的保留配额仍可能删除已归档的工作树。",
+      "保留配额上限，填整数 GiB；0 表示不限制。",
+      "默认关闭；启用后仅允许手动清理已移除记录的本地镜像。",
+      "本地镜像配额（GiB）",
+      "按当前设置作用域统计本地镜像总占用：全局统计全部镜像，工作区覆盖只统计来自该工作区的镜像。填 0 表示关闭。超过阈值时，仅自动清理远端工作树已确认移除、未永久保留且未被其他工作区或会话引用的本地镜像。与手动清理开关相互独立。",
+      "新工作树的基础分支；留空则使用当前分支。",
+      "同时初始化子模块，可能会比较慢。",
+      "自动优先使用 dsh-remote，不可用时才使用 SSH。",
+      "只填写 SSH 别名，不会保存 SSH 配置或凭据。",
+    ]) assert.ok(settingsText.includes(phrase), "Chinese settings page shows " + phrase)
+    assert.ok(buttonNamed(tree, "保存设置"))
+    const scopeSelect = findAll(tree, "select").find((node) => node.props["data-remote-worktree-settings-scope"] === "true")
+    assert.ok(scopeSelect)
+    assert.equal(scopeSelect.props.title, "切换应用范围会清空未保存的修改。")
+    scopeSelect.props.onChange({ target: { value: "workspace" } })
+    await settle()
+    tree = render(React, Page, { t: translateZh }).tree
+    const workspaceText = treeText(tree)
+    assert.ok(workspaceText.includes("继承自全局设置"))
+    assert.ok(workspaceText.includes("已覆盖"))
+    assert.ok(buttonNamed(tree, "继承"))
+    assert.ok(buttonNamed(tree, "保存覆盖"))
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "prod" } })
+    tree = render(React, Page, { t: translateZh }).tree
+    assert.ok(buttonNamed(tree, "保存覆盖").props.disabled === false)
+    const pendingText = treeText(tree)
+    assert.ok(pendingText.includes("待保存"))
+    assert.ok(pendingText.includes("已覆盖（待保存）"))
+    assert.ok(pendingText.includes("保存后成为本工作区覆盖。"))
+  } finally {
+    for (const cleanup of cleanups) cleanup?.()
+  }
+})
+
+test("the quota action reports each stop reason and falls back for unknown ones", async () => {
+  const cases = [
+    ["quota-disabled", "page.quotaDisabled", "Quota cleanup did not run because the quota is disabled."],
+    ["within-quota", "page.quotaWithin", "Quota cleanup finished; usage is within the quota."],
+    ["incomplete-measurement", "page.quotaIncomplete", "Quota cleanup stopped because the remote measurement is incomplete."],
+    ["no-candidates", "page.quotaNoCandidates", "Quota cleanup finished; no eligible worktree could be removed."],
+    ["settings-changed", "page.quotaSettingsChanged", "Quota cleanup stopped because the worktree settings changed."],
+    ["cancelled", "page.quotaCancelled", "Quota cleanup was cancelled."],
+    ["cleanup-failed", "page.quotaCleanupFailed", "Quota cleanup stopped because a cleanup action failed."],
+    [null, "page.quotaEnforced", "Quota cleanup finished."],
+    ["future-reason", "page.quotaEnforced", "Quota cleanup finished."],
+  ]
+  let stoppedReason = null
+  const host = makePageHost({
+    space: makeSpace({ quotaEnabled: true, quotaGiB: 1, overQuota: true }),
+    onEnforceQuota: async (workspaceId) => ({
+      ok: true,
+      result: { workspaceId, removed: [], retained: [], stoppedReason },
+    }),
+  })
+  const page = await mountPage(host)
+  try {
+    for (const [reason, key, text] of cases) {
+      stoppedReason = reason
+      let tree = page.render()
+      const button = pageButton(tree, "enforce-quota")
+      assert.equal(button.props.disabled, false)
+      button.props.onClick()
+      await settle()
+      tree = page.render()
+      const notice = findAll(tree, "span").find((node) => node.props["data-remote-worktree-notice"] === key)
+      assert.ok(notice, "notice " + key + " for " + String(reason))
+      assert.equal(notice.children[0], text)
+      assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-error"]), undefined)
+      assert.equal(pageButton(tree, "enforce-quota").props.disabled, false)
+    }
+    assert.equal(host.events.quota.length, cases.length)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("quota settings must be whole GiB numbers", async () => {
+  const host = makePageHost()
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    const saveButton = () => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    for (const value of ["1.5", "0.25", "-1", "abc"]) {
+      fieldInput(tree, "quotaGiB").props.onChange({ target: { value } })
+      tree = page.render()
+      saveButton().props.onClick()
+      await settle()
+      tree = page.render()
+      assert.equal(host.events.saves.length, 0, "reject " + value)
+      const formError = findAll(tree, "span").find((node) => node.props["data-remote-worktree-form-error"] === "settings.invalidNumber")
+      assert.ok(formError)
+      assert.equal(formError.children[0], "Quota must be a non-negative whole number of GiB.")
+      assert.equal(fieldInput(tree, "quotaGiB").props.value, value)
+    }
+    fieldInput(tree, "quotaGiB").props.onChange({ target: { value: "4" } })
+    tree = page.render()
+    saveButton().props.onClick()
+    await settle()
+    assert.equal(host.events.saves.length, 1)
+    assert.deepEqual(host.events.saves[0].patch, { quotaGiB: 4 })
+  } finally {
+    page.dispose()
+  }
+})
+
+test("resolveSettings keeps one read at a time and discards a stale workspace answer", async () => {
+  const host = makePageHost({
+    file: makeSettingsFile({ global: { sshAlias: "global" }, workspaces: { w1: { sshAlias: "one" } } }),
+    workspaces: [{ id: "w1", name: "Demo" }, { id: "w2", name: "Second" }],
+    resolved: {
+      w1: { executionMode: "ssh", sshAlias: "one", submodules: false, baseBranch: "", archiveCleanup: true, quotaGiB: 0, localMirrorCleanup: false, localMirrorQuotaGiB: 0 },
+      w2: { executionMode: "auto", sshAlias: "two", submodules: false, baseBranch: "", archiveCleanup: true, quotaGiB: 0, localMirrorCleanup: false, localMirrorQuotaGiB: 0 },
+    },
+  })
+  const pending = new Map()
+  const originalRead = host.readSettings
+  host.readSettings = (workspaceId) => {
+    if (workspaceId !== "w1" && workspaceId !== "w2") return originalRead(workspaceId)
+    host.events.reads.push(workspaceId)
+    return new Promise((resolve) => {
+      pending.set(workspaceId, () =>
+        resolve({
+          ok: true,
+          file: host.file,
+          workspaces: host.workspaces,
+          defaults: host.defaults,
+          resolved: { settings: host.resolved[workspaceId], scope: "workspace" },
+        }),
+      )
+    })
+  }
+  const controller = client.createPageController(host)
+  await controller.refresh()
+  assert.equal(controller.get().resolvedFor, null)
+  const first = controller.resolveSettings("w1")
+  await settle(2)
+  assert.equal(controller.get().busy, "settings")
+  assert.equal(host.events.reads.at(-1), "w1")
+  const second = controller.resolveSettings("w2")
+  await settle(2)
+  assert.equal(host.events.reads.filter((id) => id === "w2").length, 0)
+  assert.equal(controller.get().busy, "settings")
+  pending.get("w1")()
+  await settle(2)
+  assert.equal(controller.get().resolvedFor, null)
+  assert.equal(host.events.reads.at(-1), "w2")
+  assert.equal(controller.get().busy, "settings")
+  pending.get("w2")()
+  const [firstResult, secondResult] = await Promise.all([first, second])
+  await settle()
+  assert.deepEqual(firstResult, { ok: false, stale: true })
+  assert.deepEqual(secondResult, { ok: true })
+  const done = controller.get()
+  assert.equal(done.busy, null)
+  assert.equal(done.resolvedFor, "w2")
+  assert.equal(done.resolved.settings.sshAlias, "two")
+  assert.equal(host.events.reads.filter((id) => id === "w2").length, 1)
+})
+
+test("switching workspace settings does not show the previous workspace resolution while the next read is pending", async () => {
+  const settings = (sshAlias) => ({
+    executionMode: "auto",
+    sshAlias,
+    submodules: false,
+    baseBranch: "",
+    archiveCleanup: true,
+    quotaGiB: 0,
+    localMirrorCleanup: false,
+    localMirrorQuotaGiB: 0,
+  })
+  const host = makePageHost({
+    file: makeSettingsFile({ global: { sshAlias: "global-alias" }, workspaces: {} }),
+    workspaces: [{ id: "w1", name: "Demo" }, { id: "w2", name: "Second" }],
+    resolved: { w1: settings("w1-resolved"), w2: settings("w2-resolved") },
+  })
+  const pending = new Map()
+  const originalRead = host.readSettings
+  host.readSettings = (workspaceId) => {
+    if (workspaceId !== "w1" && workspaceId !== "w2") return originalRead(workspaceId)
+    host.events.reads.push(workspaceId)
+    return new Promise((resolve) => {
+      pending.set(workspaceId, () =>
+        resolve({
+          ok: true,
+          file: host.file,
+          workspaces: host.workspaces,
+          defaults: host.defaults,
+          resolved: { settings: host.resolved[workspaceId], scope: "workspace" },
+        }),
+      )
+    })
+  }
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-scope"] === "true").props.onChange({ target: { value: "workspace" } })
+    await settle(2)
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "global-alias")
+    pending.get("w1")()
+    await settle()
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "w1-resolved")
+    const workspaceSelect = findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-workspace"] === "true")
+    workspaceSelect.props.onChange({ target: { value: "w2" } })
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "global-alias")
+    pending.get("w2")()
+    await settle()
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "w2-resolved")
+    assert.equal(host.events.reads.filter((id) => id === "w2").length, 1)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("worktree rows, quota state, and action labels explain themselves", async () => {
+  const host = makePageHost({
+    file: makeSettingsFile({ global: { localMirrorCleanup: true } }),
+    space: makeSpace({ quotaEnabled: false }),
+    records: [
+      makeCleanup("retained", { code: "DIRTY", message: "worktree has changes" }, { sessionId: "s-arch", sourceSessionId: "s-arch", sourceWorkspaceId: "w1", phase: "archived", remoteState: "present", localState: "present" }),
+      makeCleanup("blocked", { code: "BLOCKED", message: "repo busy" }, { sessionId: "s-blocked", sourceSessionId: "s-blocked", sourceWorkspaceId: "w1", phase: "archived", remoteState: "present", localState: "present" }),
+      makeCleanup("removed", null, { sessionId: "s-removed", sourceSessionId: "s-removed", sourceWorkspaceId: "w1", phase: "removed", remoteState: "removed", localState: "present" }),
+    ],
+  })
+  const page = await mountPage(host)
+  try {
+    const tree = page.render()
+    const description = findAll(tree, "span").find((node) => node.props["data-remote-worktree-description"] === "true")
+    assert.ok(description)
+    assert.equal(description.children[0], "Review remote worktrees, their cleanup state, and the settings that control them.")
+    const filterHint = findAll(tree, "span").find((node) => node.props["data-remote-worktree-filter-hint"] === "true")
+    assert.equal(filterHint.children[0], "Filters by source workspace")
+    const summary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.match(treeText(summary), /Quota: Not enabled/)
+    const quotaHint = findAll(summary, "span").find((node) => node.props["data-remote-worktree-quota-disabled-hint"] === "true")
+    assert.equal(quotaHint.children[0], "Set a retention quota greater than 0 in Settings to enable quota cleanup.")
+    const enforce = pageButton(tree, "enforce-quota")
+    assert.equal(enforce.props.disabled, true)
+    assert.equal(enforce.props.title, "Enable a quota in Settings to enforce it.")
+    const archived = rowNode(tree, "s-arch")
+    assert.equal(findAll(archived, "span").find((span) => span.props.key === "phase-hint").children[0], "The Session has ended; this remote worktree is kept until cleaned up.")
+    assert.equal(findAll(archived, "span").find((span) => span.props.key === "keep").children[0], "Permanent keep: no")
+    assert.equal(findAll(archived, "span").find((span) => span.props.key === "branch").children[0], "Branch: dsh/0123456789ab")
+    assert.equal(pageButton(archived, "cleanup").props.title, "Retry cleaning up the remote worktree.")
+    assert.equal(pageButton(archived, "dismiss").props.title, "Marks the cleanup notice for this record as dismissed; the worktree and its files are not deleted.")
+    const reasonSpan = findAll(archived, "span").find((node) => node.props.key === "reason")
+    assert.equal(reasonSpan.props.style.color, undefined)
+    const blocked = rowNode(tree, "s-blocked")
+    const blockedReason = findAll(blocked, "span").find((node) => node.props.key === "reason")
+    assert.ok(blockedReason.props.style.color)
+    const removed = rowNode(tree, "s-removed")
+    const cleanLocal = pageButton(removed, "cleanup-local")
+    assert.equal(cleanLocal.children[0], "Clean local mirror")
+    assert.equal(cleanLocal.props.title, "Deletes the local mirror on this machine. Available only for removed worktrees when local mirror cleanup is enabled and the worktree is not kept.")
+    assert.equal(findAll(removed, "span").find((span) => span.props.key === "phase-hint").children[0], "The remote worktree is gone; the local mirror may still exist.")
+  } finally {
+    page.dispose()
+  }
+})
+
+test("settings fields are grouped with help text and inheritance sources, and drafts show pending state", async () => {
+  const file = makeSettingsFile({ global: { sshAlias: "prod" }, workspaces: { w1: { sshAlias: "lab" } } })
+  delete file.global.baseBranch
+  const host = makePageHost({
+    file,
+    workspaces: [{ id: "w1", name: "Demo" }],
+    onSave: async (body, h) => {
+      const layers = { ...h.file.workspaces }
+      layers[body.workspaceId] = { ...(layers[body.workspaceId] ?? {}), ...(body.patch ?? {}) }
+      h.file = { ...h.file, workspaces: layers, revision: h.file.revision + 1 }
+      return { ok: true, file: h.file, workspaces: h.workspaces, defaults: h.defaults, resolved: { settings: h.file.global, scope: "workspace" } }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-description"] === "true").children[0], "Review remote worktrees, their cleanup state, and the settings that control them.")
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    const fields = findAll(tree, "div").filter((node) => node.props["data-remote-worktree-field"]).map((node) => node.props["data-remote-worktree-field"])
+    assert.deepEqual(fields, [
+      "archiveCleanup",
+      "quotaGiB",
+      "localMirrorCleanup",
+      "localMirrorQuotaGiB",
+      "baseBranch",
+      "submodules",
+      "executionMode",
+      "sshAlias",
+    ])
+    const groupOrder = findAll(tree, "div")
+      .filter((node) => node.props["data-remote-worktree-field-group"])
+      .map((node) => node.props["data-remote-worktree-field-group"])
+    assert.deepEqual(groupOrder, ["cleanup", "creation"])
+    const groupOf = (name) => findAll(tree, "div").find((node) => node.props["data-remote-worktree-field-group"] === name)
+    assert.ok(treeText(groupOf("cleanup")).includes("Cleanup & space"))
+    assert.ok(treeText(groupOf("cleanup")).includes("Controls when remote worktrees are cleaned up and how much space they may use."))
+    assert.ok(treeText(groupOf("creation")).includes("Creation"))
+    assert.ok(treeText(groupOf("creation")).includes("Usually safe to leave at the defaults."))
+    const helps = {
+      archiveCleanup: "Automatically cleans up the remote worktree after archiving. Turning this off skips cleanup on archive; an enabled retention quota may still remove archived worktrees.",
+      quotaGiB: "Upper limit in whole GiB; 0 means no limit.",
+      localMirrorCleanup: "Off by default. When enabled, only allows cleaning the local mirrors of removed records manually.",
+      localMirrorQuotaGiB: "Counts total local mirror usage within the current settings scope: global counts every mirror, while a workspace override counts only mirrors from that workspace. 0 turns it off. Above the quota, only local mirrors whose remote worktree is confirmed removed, not kept permanently, and not referenced by another workspace or Session are cleaned. Independent of the manual Clean local mirror switch.",
+      baseBranch: "Branch to base new worktrees on; leave empty to use the current branch.",
+      submodules: "Also initializes submodules; this can be slow.",
+      executionMode: "Auto prefers dsh-remote and falls back to SSH only when it is unavailable.",
+      sshAlias: "SSH alias only; no SSH configuration or credentials are stored.",
+    }
+    for (const [field, help] of Object.entries(helps)) {
+      const node = findAll(fieldNode(tree, field), "span").find((span) => span.props["data-remote-worktree-field-help"] === field)
+      assert.ok(node, "field " + field + " has help")
+      assert.equal(node.children[0], help)
+    }
+    const scopeLabel = findAll(tree, "span").find((node) => node.props.key === "label" && treeText(node) === "Apply to")
+    assert.ok(scopeLabel)
+    assert.equal(scopeLabel.props.title, "Switching the scope discards unsaved changes.")
+    const scopeSelect = findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-scope"] === "true")
+    assert.equal(scopeSelect.props.title, "Switching the scope discards unsaved changes.")
+    assert.deepEqual(scopeSelect.children.map((option) => [option.props.value, option.children[0]]), [["global", "All workspaces (global)"], ["workspace", "Single workspace"]])
+    const revisions = findAll(tree, "span").filter((node) => node.props["data-remote-worktree-revision"] !== undefined)
+    assert.equal(revisions.length, 1, "the settings page exposes exactly one revision hook")
+    const ordered = []
+    walk(tree, (node) => ordered.push(node))
+    const lastFieldIndex = ordered.reduce((last, node, index) => (node.props && node.props["data-remote-worktree-field"] ? index : last), -1)
+    assert.ok(lastFieldIndex > 0, "the settings page renders fields")
+    const creationGroupIndex = ordered.findIndex((node) => node.props && node.props["data-remote-worktree-field-group"] === "creation")
+    const localQuotaFieldIndex = ordered.findIndex((node) => node.props && node.props["data-remote-worktree-field"] === "localMirrorQuotaGiB")
+    assert.ok(creationGroupIndex > 0, "the creation group is rendered")
+    assert.ok(localQuotaFieldIndex > 0 && localQuotaFieldIndex < creationGroupIndex, "the local mirror quota stays in the cleanup group")
+    assert.ok(ordered.indexOf(revisions[0]) > lastFieldIndex, "the revision hook appears after the fields")
+    const revision = revisions[0]
+    assert.match(treeText(revision), /Revision: 3/)
+    const revisionHint = findAll(tree, "span").find((node) => node.props["data-remote-worktree-revision-hint"] === "true")
+    assert.equal(revisionHint.children[0], "Used to detect concurrent changes.")
+    const saveStatus = () => findAll(page.render(), "span").find((node) => node.props["data-remote-worktree-save-status"] !== undefined)
+    const discard = () => findAll(page.render(), "button").find((node) => node.props["data-remote-worktree-discard"] === "true")
+    assert.equal(saveStatus().props["data-remote-worktree-save-status"], "clean")
+    assert.equal(saveStatus().children[0], "Change a field to enable saving.")
+    assert.equal(discard(), undefined)
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "draft" } })
+    tree = page.render()
+    assert.equal(saveStatus().props["data-remote-worktree-save-status"], "unsaved")
+    assert.equal(saveStatus().children[0], "Unsaved changes")
+    assert.equal(discard().props.title, "Discard the unsaved changes without contacting the Host.")
+    assert.equal(discard().children[0], "Discard changes")
+    discard().props.onClick()
+    tree = page.render()
+    assert.equal(host.events.saves.length, 0)
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "prod")
+    assert.equal(saveStatus().props["data-remote-worktree-save-status"], "clean")
+    assert.equal(discard(), undefined)
+
+    scopeSelect.props.onChange({ target: { value: "workspace" } })
+    await settle()
+    tree = page.render()
+    const stateOf = (name) => findAll(fieldNode(page.render(), name), "span").find((span) => span.props["data-remote-worktree-field-state"] !== undefined)
+    assert.equal(treeText(stateOf("sshAlias")), "Overridden")
+    assert.equal(treeText(stateOf("baseBranch")), "Inherited from default")
+    assert.equal(treeText(stateOf("archiveCleanup")), "Inherited from global settings")
+    fieldInput(tree, "sshAlias").props.onChange({ target: { value: "draft-alias" } })
+    tree = page.render()
+    assert.equal(stateOf("sshAlias").props["data-remote-worktree-field-state"], "overridden")
+    assert.equal(stateOf("sshAlias").props["data-remote-worktree-field-draft"], "true")
+    assert.equal(treeText(stateOf("sshAlias")), "Overridden (pending save)")
+    findAll(tree, "button").find((node) => node.props["data-remote-worktree-discard"] === "true").props.onClick()
+    tree = page.render()
+    assert.equal(fieldInput(tree, "sshAlias").props.value, "lab")
+    assert.equal(host.events.saves.length, 0)
+    const inheritButton = findAll(tree, "button").find((node) => node.props["data-remote-worktree-inherit"] === "sshAlias")
+    assert.equal(inheritButton.props.title, "Clears the workspace override for this field and returns to inheriting.")
+    fieldInput(tree, "baseBranch").props.onChange({ target: { value: "release" } })
+    tree = page.render()
+    assert.equal(stateOf("baseBranch").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(stateOf("baseBranch").props["data-remote-worktree-field-draft"], "true")
+    assert.equal(treeText(stateOf("baseBranch")), "Pending save")
+    const pendingHint = findAll(fieldNode(tree, "baseBranch"), "span").find((span) => span.props["data-remote-worktree-field-draft-hint"] === "true")
+    assert.equal(pendingHint.children[0], "Saving makes this a workspace override.")
+    findAll(tree, "button").find((node) => node.props["data-remote-worktree-save"] === "true").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.deepEqual(host.events.saves[0], { scope: "workspace", workspaceId: "w1", patch: { baseBranch: "release" }, expectedRevision: 3 })
+    assert.equal(stateOf("baseBranch").props["data-remote-worktree-field-state"], "overridden")
+    assert.equal(treeText(stateOf("baseBranch")), "Overridden")
+    assert.equal(stateOf("baseBranch").props["data-remote-worktree-field-draft"], undefined)
+    assert.equal(findAll(fieldNode(tree, "baseBranch"), "span").find((span) => span.props["data-remote-worktree-field-draft-hint"] === "true"), undefined)
+    assert.equal(saveStatus().props["data-remote-worktree-save-status"], "clean")
+    assert.equal(discard(), undefined)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("the Settings tab shows its own loading copy while the settings read is in flight", async () => {
+  let releaseRead = null
+  const host = makePageHost()
+  host.readSettings = () => new Promise((resolve) => {
+    releaseRead = () => resolve({ ok: true, file: host.file, workspaces: host.workspaces, defaults: host.defaults })
+  })
+  const React = makeReact()
+  const Page = client.createSettingsPage(React, host)
+  const initial = render(React, Page, {})
+  const disposers = initial.effects.map((effect) => effect())
+  try {
+    await settle(2)
+    let tree = render(React, Page, {}).tree
+    tabButton(tree, "settings").props.onClick()
+    tree = render(React, Page, {}).tree
+    const loading = findAll(tree, "span").find((node) => node.props["data-remote-worktree-loading"] === "true")
+    assert.ok(loading)
+    assert.equal(loading.children[0], "Loading settings…")
+    releaseRead()
+    await settle()
+    tree = render(React, Page, {}).tree
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-loading"]), undefined)
+    assert.ok(fieldNode(tree, "sshAlias"))
+  } finally {
+    for (const dispose of disposers) dispose?.()
+  }
+})
+
+test("local mirror quota settings validate whole GiB numbers, show help, and save as a number", async () => {
+  const host = makePageHost({
+    onSave: async (body, h) => {
+      h.file = makeSettingsFile({
+        revision: h.file.revision + 1,
+        global: { ...h.file.global, ...(body.patch ?? {}) },
+        workspaces: h.file.workspaces,
+      })
+      return { ok: true, file: h.file, workspaces: h.workspaces, defaults: h.defaults, resolved: { settings: h.file.global, scope: "global" } }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    const quotaInput = () => fieldInput(page.render(), "localMirrorQuotaGiB")
+    assert.equal(quotaInput().props.type, "number")
+    assert.equal(quotaInput().props.min, 0)
+    assert.equal(quotaInput().props.value, "0")
+    const help = findAll(fieldNode(tree, "localMirrorQuotaGiB"), "span").find((span) => span.props["data-remote-worktree-field-help"] === "localMirrorQuotaGiB")
+    assert.ok(help, "the local mirror quota field has help")
+    assert.equal(
+      help.children[0],
+      "Counts total local mirror usage within the current settings scope: global counts every mirror, while a workspace override counts only mirrors from that workspace. 0 turns it off. Above the quota, only local mirrors whose remote worktree is confirmed removed, not kept permanently, and not referenced by another workspace or Session are cleaned. Independent of the manual Clean local mirror switch.",
+    )
+    const saveButton = () => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-save"] === "true")
+    for (const value of ["1.5", "-1", "1048577", "12x", ""]) {
+      quotaInput().props.onChange({ target: { value } })
+      tree = page.render()
+      assert.equal(saveButton().props.disabled, false)
+      saveButton().props.onClick()
+      await settle()
+      tree = page.render()
+      assert.equal(host.events.saves.length, 0)
+      const formError = findAll(tree, "span").find((node) => node.props["data-remote-worktree-form-error"] === "settings.invalidNumber")
+      assert.ok(formError, "invalid quota " + JSON.stringify(value) + " is rejected")
+      assert.equal(formError.children[0], "Quota must be a non-negative whole number of GiB.")
+      assert.equal(quotaInput().props.value, value)
+    }
+    quotaInput().props.onChange({ target: { value: "12" } })
+    tree = page.render()
+    saveButton().props.onClick()
+    await settle()
+    tree = page.render()
+    assert.equal(host.events.saves.length, 1)
+    assert.deepEqual(host.events.saves[0], { scope: "global", patch: { localMirrorQuotaGiB: 12 }, expectedRevision: 3 })
+    assert.equal(typeof host.events.saves[0].patch.localMirrorQuotaGiB, "number")
+    assert.equal(findAll(tree, "span").find((node) => node.props["data-remote-worktree-form-error"]), undefined)
+    assert.equal(quotaInput().props.value, "12")
+    assert.equal(saveButton().props.disabled, true)
+  } finally {
+    page.dispose()
+  }
+})
+
+test("local mirror quota overrides inherit and override the global value", async () => {
+  const host = makePageHost({
+    file: makeSettingsFile({
+      global: { localMirrorQuotaGiB: 5 },
+      workspaces: { w1: { localMirrorQuotaGiB: 9 } },
+    }),
+    workspaces: [{ id: "w1", name: "Demo" }, { id: "w2", name: "Second" }],
+    resolved: {
+      w1: { executionMode: "auto", sshAlias: "", submodules: false, baseBranch: "", archiveCleanup: true, quotaGiB: 0, localMirrorCleanup: false, localMirrorQuotaGiB: 9 },
+      w2: { executionMode: "auto", sshAlias: "", submodules: false, baseBranch: "", archiveCleanup: true, quotaGiB: 0, localMirrorCleanup: false, localMirrorQuotaGiB: 5 },
+    },
+    onSave: async (body, h) => {
+      const layers = { ...h.file.workspaces }
+      if (Array.isArray(body.clear)) {
+        const layer = { ...(layers[body.workspaceId] ?? {}) }
+        for (const key of body.clear) delete layer[key]
+        layers[body.workspaceId] = layer
+        if (body.workspaceId === "w1" && body.clear.includes("localMirrorQuotaGiB")) h.resolved.w1 = { ...h.resolved.w1, localMirrorQuotaGiB: 5 }
+      } else {
+        layers[body.workspaceId] = { ...(layers[body.workspaceId] ?? {}), ...body.patch }
+        if (body.workspaceId === "w1") h.resolved.w1 = { ...h.resolved.w1, ...body.patch }
+      }
+      h.file = makeSettingsFile({ revision: h.file.revision + 1, global: h.file.global, workspaces: layers })
+      return { ok: true, file: h.file, workspaces: h.workspaces, defaults: h.defaults, resolved: { settings: h.resolved[body.workspaceId] ?? h.file.global, scope: "workspace" } }
+    },
+  })
+  const page = await mountPage(host)
+  try {
+    let tree = page.render()
+    tabButton(tree, "settings").props.onClick()
+    tree = page.render()
+    findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-scope"] === "true").props.onChange({ target: { value: "workspace" } })
+    await settle()
+    tree = page.render()
+    const stateOf = (name) => findAll(fieldNode(page.render(), name), "span").find((span) => span.props["data-remote-worktree-field-state"] !== undefined)
+    const quotaInput = () => fieldInput(page.render(), "localMirrorQuotaGiB")
+    assert.equal(stateOf("localMirrorQuotaGiB").props["data-remote-worktree-field-state"], "overridden")
+    assert.equal(quotaInput().props.value, "9")
+    const inheritButton = (name) => findAll(page.render(), "button").find((button) => button.props["data-remote-worktree-inherit"] === name)
+    assert.ok(inheritButton("localMirrorQuotaGiB"))
+    quotaInput().props.onChange({ target: { value: "7" } })
+    tree = page.render()
+    findAll(tree, "button").find((button) => button.props["data-remote-worktree-save"] === "true").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.deepEqual(host.events.saves[0], { scope: "workspace", workspaceId: "w1", patch: { localMirrorQuotaGiB: 7 }, expectedRevision: 3 })
+    assert.equal(typeof host.events.saves[0].patch.localMirrorQuotaGiB, "number")
+    assert.equal(quotaInput().props.value, "7")
+    inheritButton("localMirrorQuotaGiB").props.onClick()
+    await settle()
+    tree = page.render()
+    assert.deepEqual(host.events.saves[1], { scope: "workspace", workspaceId: "w1", clear: ["localMirrorQuotaGiB"], expectedRevision: 4 })
+    assert.equal(stateOf("localMirrorQuotaGiB").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(fieldInput(tree, "localMirrorQuotaGiB").props.value, "5")
+    const workspaceSelect = findAll(tree, "select").find((select) => select.props["data-remote-worktree-settings-workspace"] === "true")
+    workspaceSelect.props.onChange({ target: { value: "w2" } })
+    await settle()
+    tree = page.render()
+    assert.equal(stateOf("localMirrorQuotaGiB").props["data-remote-worktree-field-state"], "inherited")
+    assert.equal(fieldInput(tree, "localMirrorQuotaGiB").props.value, "5")
+  } finally {
+    page.dispose()
+  }
+})
+
+test("the worktree summary explains the local mirror quota and the last automatic cleanup", async () => {
+  const baseButtons = ["Refresh", "Worktrees", "Settings", "Enforce quota"]
+  const hostDefault = makePageHost()
+  const pageDefault = await mountPage(hostDefault)
+  try {
+    const tree = pageDefault.render()
+    const summary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.match(treeText(summary), /Local mirror quota: Not enabled/)
+    const disabled = findAll(summary, "span").find((node) => node.props["data-remote-worktree-local-quota"] === "disabled")
+    assert.ok(disabled)
+    const hint = findAll(summary, "span").find((node) => node.props["data-remote-worktree-local-quota-disabled-hint"] === "true")
+    assert.equal(hint.children[0], "Set a local mirror quota greater than 0 in Settings to clean local mirrors automatically.")
+    assert.equal(findAll(summary, "span").find((node) => node.props["data-remote-worktree-local-enforcement"]), undefined)
+    assert.deepEqual(buttonLabels(tree), baseButtons)
+  } finally {
+    pageDefault.dispose()
+  }
+  const hostEnabled = makePageHost({
+    space: makeSpace({
+      localQuotaGiB: 4,
+      localQuotaBytes: 4 * 1024 * 1024 * 1024,
+      localQuotaEnabled: true,
+      overLocalQuota: true,
+      usedLocalBytes: 5 * 1024 * 1024 * 1024,
+      localComplete: false,
+      localEnforcement: { at: Date.UTC(2026, 0, 2, 3, 4, 5), removed: ["s1", "s2"], retained: ["s3"], stoppedReason: "incomplete-measurement" },
+    }),
+  })
+  const pageEnabled = await mountPage(hostEnabled)
+  try {
+    const tree = pageEnabled.render()
+    const summary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.ok(findAll(summary, "span").find((node) => node.props["data-remote-worktree-local-quota"] === "over"))
+    assert.match(treeText(summary), /Local mirror quota: 4 GiB \(used 5\.00 GiB, over quota, incomplete\)/)
+    assert.match(treeText(summary), /Last auto cleanup: removed 2, kept 1, stopped: measurement is incomplete \(2026-01-02 03:04 UTC\)/)
+    assert.deepEqual(buttonLabels(tree), baseButtons)
+  } finally {
+    pageEnabled.dispose()
+  }
+  const hostWithin = makePageHost({
+    space: makeSpace({
+      localQuotaGiB: 4,
+      localQuotaEnabled: true,
+      overLocalQuota: false,
+      usedLocalBytes: 2048,
+      localComplete: true,
+      localEnforcement: { at: Date.UTC(2026, 0, 2, 3, 4, 5), removed: [], retained: [], stoppedReason: "within-quota" },
+    }),
+  })
+  const pageWithin = await mountPage(hostWithin)
+  try {
+    const tree = pageWithin.render()
+    const summary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.ok(findAll(summary, "span").find((node) => node.props["data-remote-worktree-local-quota"] === "within"))
+    assert.match(treeText(summary), /Local mirror quota: 4 GiB \(used 2\.00 KiB\)/)
+    assert.match(treeText(summary), /Last auto cleanup: removed 0, kept 0, stopped: usage is within the quota \(2026-01-02 03:04 UTC\)/)
+  } finally {
+    pageWithin.dispose()
+  }
+})
+
+test("the local mirror quota does not enable the manual clean button while localMirrorCleanup is off", async () => {
+  const host = makePageHost({
+    file: makeSettingsFile({ global: { localMirrorCleanup: false }, workspaces: {} }),
+    space: makeSpace({
+      localQuotaGiB: 3,
+      localQuotaEnabled: true,
+      overLocalQuota: true,
+      usedLocalBytes: 4 * 1024 * 1024 * 1024,
+      localEnforcement: { at: Date.UTC(2026, 0, 2, 3, 4, 5), removed: ["s1"], retained: [], stoppedReason: "done" },
+    }),
+    records: [
+      makeCleanup("removed", null, { sessionId: "s-removed", sourceSessionId: "s-removed", sourceWorkspaceId: "w1", phase: "removed", remoteState: "removed", localState: "present" }),
+    ],
+  })
+  const page = await mountPage(host)
+  try {
+    const tree = page.render()
+    const summary = findAll(tree, "section").find((node) => node.props["data-remote-worktree-summary"] === "true")
+    assert.match(treeText(summary), /Local mirror quota: 3 GiB \(used 4\.00 GiB, over quota\)/)
+    assert.match(treeText(summary), /Last auto cleanup: removed 1, kept 0, stopped: finished \(2026-01-02 03:04 UTC\)/)
+    const removed = rowNode(tree, "s-removed")
+    assert.deepEqual(rowActions(removed), [["restore", "Restore worktree"], ["dismiss", "Dismiss"]])
+    assert.equal(pageButton(tree, "cleanup-local"), undefined)
+    assert.deepEqual(buttonLabels(tree), ["Refresh", "Worktrees", "Settings", "Enforce quota", "Restore worktree", "Dismiss"])
+  } finally {
+    page.dispose()
+  }
+})
+
+test("callSpace accepts optional local mirror quota fields and rejects damaged ones", async () => {
+  const baseSnapshot = () => {
+    const { localQuotaGiB, localQuotaBytes, localQuotaEnabled, overLocalQuota, localEnforcement, ...legacy } = makeSpace()
+    return legacy
+  }
+  const legacyFetch = fakeFetch({ status: 200, json: async () => ({ ok: true, snapshot: baseSnapshot() }) })
+  const legacyAnswer = await withGlobals({ fetch: legacyFetch.impl }, () => client.callSpace(null))
+  assert.equal(legacyAnswer.snapshot.quotaGiB, 0)
+
+  const extendedFetch = fakeFetch({
+    status: 200,
+    json: async () => ({
+      ok: true,
+      snapshot: makeSpace({
+        localQuotaGiB: 4,
+        localQuotaBytes: 4 * 1024 * 1024 * 1024,
+        localQuotaEnabled: true,
+        overLocalQuota: false,
+        localEnforcement: { at: Date.UTC(2026, 0, 2, 3, 4, 5), removed: ["s1"], retained: [], stoppedReason: "done" },
+      }),
+    }),
+  })
+  const extendedAnswer = await withGlobals({ fetch: extendedFetch.impl }, () => client.callSpace(null))
+  assert.equal(extendedAnswer.snapshot.localQuotaEnabled, true)
+  assert.equal(extendedAnswer.snapshot.localEnforcement.removed[0], "s1")
+
+  for (const bad of [
+    { localQuotaGiB: 1.5 },
+    { localQuotaGiB: -1 },
+    { localQuotaBytes: -1 },
+    { localQuotaEnabled: "yes" },
+    { overLocalQuota: 1 },
+    { localEnforcement: "nope" },
+    { localEnforcement: { at: "soon", removed: [], retained: [] } },
+    { localEnforcement: { at: 1, removed: [1], retained: [] } },
+    { localEnforcement: { at: 1, removed: [], retained: [null] } },
+    { localEnforcement: { at: 1, removed: [], retained: [], stoppedReason: 7 } },
+  ]) {
+    const damaged = fakeFetch({ status: 200, json: async () => ({ ok: true, snapshot: makeSpace(bad) }) })
+    await assert.rejects(
+      () => withGlobals({ fetch: damaged.impl }, () => client.callSpace(null)),
+      (error) => error.code === "SPACE_BAD_ANSWER",
+    )
+  }
 })

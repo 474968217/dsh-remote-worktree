@@ -56,6 +56,51 @@ export interface HandoffError {
   readonly message: string
 }
 
+/** One real boundary of preparing and binding a remote worktree for a handoff. */
+export type WorktreeStage = 'prepare' | 'checkout' | 'submodules' | 'bind'
+
+/** The lifecycle of one worktree stage inside a single delivery attempt. */
+export type WorktreeStageState = 'pending' | 'running' | 'done' | 'skipped' | 'failed'
+
+/** What happened to one stage; times stay null when the boundary was never observed. */
+export interface WorktreeStageRecord {
+  readonly stage: WorktreeStage
+  readonly state: WorktreeStageState
+  readonly startedAt: number | null
+  readonly endedAt: number | null
+  /** Why the stage was skipped, for example 'disabled' or 'already-created'. */
+  readonly reason?: string
+}
+
+/** The live progress of the latest delivery attempt, reported from Host call boundaries. */
+export interface HandoffProgress {
+  /** One-based attempt sequence; independent of the legacy retry counter on the state. */
+  readonly attempt: number
+  /** The four stages, always in prepare, checkout, submodules, bind order. */
+  readonly stages: WorktreeStageRecord[]
+  readonly current: WorktreeStage | null
+  readonly failedStage: WorktreeStage | null
+  /** Whether submodule initialization is enabled for this attempt. */
+  readonly submodules: boolean
+  readonly branch: string | null
+  readonly worktreePath: string | null
+  readonly baseBranch: string | null
+  readonly baseCommit: string | null
+  readonly error: HandoffError | null
+  readonly startedAt: number
+  readonly updatedAt: number
+}
+
+/** One settled delivery attempt, kept newest-last for the retry history. */
+export interface HandoffAttemptRecord {
+  readonly attempt: number
+  readonly startedAt: number
+  readonly endedAt: number
+  readonly outcome: 'delivered' | 'failed' | 'blocked' | 'cancelled' | 'aborted'
+  readonly failedStage: WorktreeStage | null
+  readonly error: HandoffError | null
+}
+
 export interface HandoffState {
   readonly sessionId: string
   readonly phase: HandoffPhase
@@ -69,6 +114,10 @@ export interface HandoffState {
   /** Why a delivered source Session was left in the session list, or null when it was archived. */
   readonly archiveError: HandoffError | null
   readonly attempts: number
+  /** Progress of the latest attempt; null before the first attempt. */
+  readonly progress: HandoffProgress | null
+  /** Settled attempts, oldest to newest, at most ten. */
+  readonly attemptHistory: HandoffAttemptRecord[]
   readonly capturedMessages: number
   readonly updatedAt: number
   /** The execution provider chosen for this handoff; absent on records written before P2. */
@@ -92,6 +141,12 @@ export interface HandoffState {
  */
 export type CleanupStatus = 'pending' | 'retained' | 'removed' | 'blocked'
 
+/** Which playback/cleanup phase a record is in; absent on records written before P3. */
+export type CleanupPhase = 'active' | 'archived' | 'restoring' | 'removed'
+
+/** The last observed state of one cleanup target: present, removed, unverified, or not applicable. */
+export type CleanupTargetState = 'present' | 'removed' | 'unknown' | 'not-applicable'
+
 /** One Session's persisted archive cleanup record; what happened and why it was kept. */
 export interface CleanupRecord {
   readonly version: 1
@@ -110,6 +165,24 @@ export interface CleanupRecord {
   readonly provider?: ProviderKind
   /** Whether the worktree was deliberately kept by the user. */
   readonly keep?: boolean
+  /** The archive/restore lifecycle phase; absent on records written before P3. */
+  readonly phase?: CleanupPhase
+  /** When the Session was archived, in epoch milliseconds; absent on records written before P3. */
+  readonly archivedAt?: number
+  /** The workspace the archived Session belonged to, when known. */
+  readonly sourceWorkspaceId?: string | null
+  /** The local dsh-remote mirror directory paired with the worktree, when known. */
+  readonly localMirror?: string | null
+  /** Last observed state of the remote worktree; absent on records written before P3. */
+  readonly remoteState?: CleanupTargetState
+  /** Last observed state of the local mirror; absent on records written before P3. */
+  readonly localState?: CleanupTargetState
+  /** When the record was first written, in epoch milliseconds. */
+  readonly createdAt?: number
+  /** When the targets were last rechecked, in epoch milliseconds. */
+  readonly lastCheckedAt?: number
+  /** Whether the user dismissed the cleanup notice for this record. */
+  readonly noticeDismissed?: boolean
 }
 
 /** How the worktree's remote Git operations choose a transport. */
@@ -129,14 +202,27 @@ export interface WorktreeSettings {
   readonly submodules: boolean
   /** Base branch for a new worktree; empty means the repository's default base. */
   readonly baseBranch: string
+  /** Whether archiving a Session cleans up its remote worktree. */
+  readonly archiveCleanup: boolean
+  /** Remote worktree retention quota in GiB; 0 disables the quota. */
+  readonly quotaGiB: number
+  /** Local dsh-remote mirror retention quota in GiB; 0 disables automatic cleanup. */
+  readonly localMirrorQuotaGiB: number
+  /** Whether archiving a Session also cleans up its local dsh-remote mirror. */
+  readonly localMirrorCleanup: boolean
 }
 
 /** A validated settings patch: any subset of the accepted fields. */
 export type PartialWorktreeSettings = Partial<WorktreeSettings>
 
+/** One accepted worktree setting key. */
+export type WorktreeSettingKey = keyof WorktreeSettings
+
 /** The complete contents of one profile's settings.json. */
 export interface SettingsFile {
   readonly version: 1
+  /** Monotonic write revision; a file written before P3 has no revision and reads as 0. */
+  readonly revision: number
   readonly global: WorktreeSettings
   readonly workspaces: Readonly<Record<string, PartialWorktreeSettings>>
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -13,6 +14,7 @@ import {
 } from "../dist/remote.js"
 import { SSH_PROBE_MARKERS } from "../dist/ssh.js"
 import { CleanupCoordinator } from "../dist/cleanup.js"
+import { SpaceCoordinator } from "../dist/space.js"
 import { createFakeRemote } from "./fake-remote.mjs"
 
 const REPO = "/work/demo"
@@ -69,11 +71,24 @@ function makeSettings(settings = {}, options = {}) {
   const calls = { resolved: [] }
   return {
     calls,
+    ...(options.available === false
+      ? { available: false, unavailableReason: options.unavailableReason ?? "The worktree settings are unavailable." }
+      : {}),
     async resolve(workspaceId) {
       calls.resolved.push(workspaceId)
       if (options.error) throw options.error
       return {
-        settings: { executionMode: "auto", sshAlias: "", submodules: false, baseBranch: "", ...settings },
+        settings: {
+          executionMode: "auto",
+          sshAlias: "",
+          submodules: false,
+          baseBranch: "",
+          archiveCleanup: true,
+          quotaGiB: 0,
+          localMirrorQuotaGiB: 0,
+          localMirrorCleanup: false,
+          ...settings,
+        },
         scope: options.scope ?? "global",
       }
     },
@@ -245,6 +260,7 @@ async function makeHarness(options = {}) {
   const listeners = new Map()
   const statusListeners = new Set()
   const ensureCalls = []
+  const localDeletes = []
   const ensureRemote = options.ensureRemote ?? {}
   const ensureRemoteWorkspace = async (request) => {
     ensureCalls.push(request)
@@ -258,6 +274,16 @@ async function makeHarness(options = {}) {
     async listRemoteProjects() {
       return typeof projects === "function" ? projects() : projects
     },
+    ...(options.noDeleteLocalMirror
+      ? {}
+      : {
+          async deleteRemoteWorkspace(request) {
+            localDeletes.push(request)
+            if (options.deleteLocalMirror === "error") throw new Error("mirror deletion failed")
+            if (typeof options.deleteLocalMirror === "function") return options.deleteLocalMirror(request)
+            return { ok: true }
+          },
+        }),
     ...(options.noEnsureRemoteWorkspace ? {} : { ensureRemoteWorkspace }),
     subscribe(listener) {
       statusListeners.add(listener)
@@ -316,6 +342,14 @@ async function makeHarness(options = {}) {
       ? undefined
       : {
           archivedSessionIds: archived,
+          async list() {
+            if (options.workspaceListError) throw new Error("workspace list unavailable")
+            const listed = options.workspaceList ?? []
+            return typeof listed === "function" ? listed() : listed
+          },
+          ...(options.workspaceEnvironments === undefined
+            ? {}
+            : { environments: options.workspaceEnvironments }),
           ...((options.workspaceId !== undefined || options.resolveWorkspace)
             ? {
                 resolveBySession:
@@ -324,6 +358,17 @@ async function makeHarness(options = {}) {
               }
             : {}),
         },
+    ...(options.terminals === undefined
+      ? {}
+      : {
+          terminals: {
+            async list() {
+              if (options.terminalsError) throw new Error("terminal list unavailable")
+              const listed = options.terminals
+              return typeof listed === "function" ? listed() : listed
+            },
+          },
+        }),
   }
   const ctx = {
     get(name) {
@@ -407,6 +452,7 @@ async function makeHarness(options = {}) {
     archived,
     services,
     ensureCalls,
+    localDeletes,
     listeners,
     coordinator,
     live,
@@ -1148,7 +1194,7 @@ test("manual cleanup still retains a dirty worktree and reports a missing record
   assert.equal(harness.coordinator.get("no-such-session"), undefined)
 })
 
-test("dismiss forgets a local record without sending any remote command", async (t) => {
+test("dismiss hides the notice without deleting the record or sending any remote command", async (t) => {
   const harness = await makeHarness({ fakeOptions: { dirty: [WORKTREE] } })
   t.after(harness.cleanupDir)
   await harness.archive()
@@ -1157,8 +1203,12 @@ test("dismiss forgets a local record without sending any remote command", async 
   const cleanupBefore = harness.remote.world.cleanupCount
   const dismissed = await harness.coordinator.dismiss(TARGET)
   assert.equal(dismissed, true)
-  assert.equal(harness.coordinator.get(TARGET), undefined)
-  assert.equal(readState(harness.profileDir).records.length, 0)
+  const kept = harness.coordinator.get(TARGET)
+  assert.equal(kept.status, "retained")
+  assert.equal(kept.noticeDismissed, true)
+  assert.equal(kept.reason.code, "WORKTREE_DIRTY")
+  assert.equal(readState(harness.profileDir).records.length, 1)
+  assert.equal(readState(harness.profileDir).records[0].noticeDismissed, true)
   assert.equal(harness.remote.runs.length, runsBefore)
   assert.equal(harness.remote.world.cleanupCount, cleanupBefore)
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
@@ -1226,7 +1276,7 @@ test("list returns persisted cleanup records newest first without changing state
   assert.equal(fs.readFileSync(damagedFile, "utf8"), "{ broken state")
 })
 
-test("a missing mirror blocks manual cleanup and a missing dshRemote blocks archive", async (t) => {
+test("a missing mirror blocks manual cleanup and a missing dshRemote does not persist archive state", async (t) => {
   const harness = await makeHarness({ projects: [] })
   t.after(harness.cleanupDir)
   writeState(harness.profileDir, [
@@ -1259,8 +1309,12 @@ test("a missing mirror blocks manual cleanup and a missing dshRemote blocks arch
   const noRemote = await makeHarness({ noDshRemote: true })
   t.after(noRemote.cleanupDir)
   await noRemote.archive()
-  const blocked = await waitFor(exists(noRemote, TARGET, "blocked"), "no dshRemote blocked")
-  assert.equal(blocked.reason.code, "CAPABILITY_MISSING")
+  await noRemote.settle(30)
+  assert.equal(noRemote.coordinator.get(TARGET), undefined)
+  assert.equal(
+    fs.existsSync(path.join(noRemote.profileDir, "dsh-remote-worktree", "cleanup.json")),
+    false,
+  )
   assert.equal(noRemote.remote.runs.length, 0)
 })
 
@@ -1292,12 +1346,11 @@ function workSpecs(ssh) {
   return ssh.calls.specs.filter((spec) => !spec.command.includes(SSH_PROBE_MARKERS.platform))
 }
 
-test("a handoff execution snapshot takes priority and cleanup never re-resolves settings", async (t) => {
+test("a handoff execution snapshot takes priority and archive settings are resolved once", async (t) => {
   const remote = createFakeRemote({ repo: REPO })
   const ssh = makeSshSubprocess(remote)
   const settings = makeSettings(
     { executionMode: "ssh", sshAlias: "settings-alias" },
-    { error: new HandoffFailure("SETTINGS_UNAVAILABLE", "The worktree settings are unavailable.") },
   )
   const handoffCalls = []
   const handoff = {
@@ -1313,7 +1366,7 @@ test("a handoff execution snapshot takes priority and cleanup never re-resolves 
   assert.deepEqual(record.execution, { provider: "ssh", sshAlias: "handoff-alias" })
   assert.equal(record.provider, "ssh")
   assert.equal(record.keep, undefined)
-  assert.deepEqual(settings.calls.resolved, [])
+  assert.deepEqual(settings.calls.resolved, ["ws-1"])
   assert.ok(handoffCalls.includes(TARGET))
   assert.equal(probeSpecs(ssh).length, 0)
   const work = workSpecs(ssh)
@@ -1359,7 +1412,7 @@ test("a resolved ssh execution persists and a restart reuses the snapshot after 
     const record = restarted.get(TARGET)
     return record && record.status === "removed" ? record : undefined
   }, "restart removed with snapshot")
-  assert.deepEqual(nextSettings.calls.resolved, [])
+  assert.deepEqual(nextSettings.calls.resolved, ["ws-7"])
   assert.deepEqual(removed.execution, { provider: "ssh", sshAlias: "old-alias" })
   const work = workSpecs(ssh)
   assert.ok(work.length > 0)
@@ -1564,7 +1617,7 @@ test("keep blocks background cleanup and records CLEANUP_KEPT", async (t) => {
   assert.ok(readState(harness.profileDir).records.some((item) => item.sessionId === "session-other" && item.keep === true))
 })
 
-test("manual cleanup ignores keep and removes the worktree", async (t) => {
+test("manual cleanup respects keep and retains the worktree", async (t) => {
   const harness = await makeHarness({ offline: true })
   t.after(harness.cleanupDir)
   await harness.archive()
@@ -1572,14 +1625,15 @@ test("manual cleanup ignores keep and removes the worktree", async (t) => {
   harness.control.offline = false
   await harness.coordinator.setKeep(TARGET, true)
   const record = await harness.coordinator.cleanup(TARGET)
-  assert.equal(record.status, "removed")
-  assert.equal(record.reason, null)
-  assert.equal(record.keep, false)
-  assert.equal(harness.remote.world.worktrees.some((item) => item.path === WORKTREE), false)
-  assert.equal(harness.remote.world.cleanupCount, 1)
+  assert.equal(record.status, "retained")
+  assert.equal(record.reason.code, "CLEANUP_KEPT")
+  assert.equal(record.keep, true)
+  assert.equal(harness.remote.world.worktrees.some((item) => item.path === WORKTREE), true)
+  assert.equal(harness.remote.world.cleanupCount, 0)
   const persisted = readState(harness.profileDir).records[0]
-  assert.equal(persisted.status, "removed")
-  assert.equal(persisted.keep, false)
+  assert.equal(persisted.status, "retained")
+  assert.equal(persisted.keep, true)
+  assert.equal(persisted.reason.code, "CLEANUP_KEPT")
 })
 
 test("clearing keep rechecks retained records and never revives a removed record", async (t) => {
@@ -1815,13 +1869,14 @@ test("restoring a removed worktree reattaches its retained branch, retains the r
 
   const inUse = await harness.coordinator.cleanup(TARGET)
   assert.equal(inUse.status, "retained")
-  assert.equal(inUse.reason.code, "WORKTREE_IN_USE")
+  assert.equal(inUse.reason.code, "CLEANUP_SESSION_ACTIVE")
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
   assert.equal(harness.remote.world.records.get(SHORT).removed, null)
   assert.equal(harness.remote.world.cleanupCount, 1)
 
   harness.archived.add(TARGET)
-  const cleaned = await harness.coordinator.cleanup(TARGET)
+  await harness.archive()
+  const cleaned = await waitFor(exists(harness, TARGET, "removed"), "re-archived removed")
   assert.equal(cleaned.status, "removed")
   assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), false)
   assert.equal(harness.remote.world.branches.has(BRANCH), true)
@@ -2114,4 +2169,1494 @@ test("an interrupted restore commit is adopted idempotently on retry and a tombs
   assert.equal(retried.status, "retained")
   assert.equal(tombstone.remote.world.records.get(SHORT).removed, null)
   assert.equal(tombstone.remote.world.worktrees.filter((entry) => entry.path === WORKTREE).length, 1)
+})
+
+test("registerWorktree records an active handed-off worktree and stays idempotent", async (t) => {
+  const harness = await makeHarness({ prime: false })
+  t.after(harness.cleanupDir)
+  const input = {
+    sessionId: "session-handoff",
+    repository: REPO,
+    worktreePath: WORKTREE,
+    branch: BRANCH,
+    sourceSessionId: SOURCE,
+    machineId: MACHINE,
+    execution: { provider: "dsh-remote" },
+    provider: "dsh-remote",
+    localMirror: MIRROR,
+    sourceWorkspaceId: "ws-handoff",
+  }
+  const record = await harness.coordinator.registerWorktree(input)
+  assert.equal(record.version, 1)
+  assert.equal(record.sessionId, "session-handoff")
+  assert.equal(record.status, "pending")
+  assert.equal(record.reason, null)
+  assert.equal(record.attempts, 0)
+  assert.equal(record.phase, "active")
+  assert.equal(record.remoteState, "present")
+  assert.equal(record.localState, "present")
+  assert.equal(record.localMirror, MIRROR)
+  assert.equal(record.sourceWorkspaceId, "ws-handoff")
+  assert.equal(record.machineId, MACHINE)
+  assert.equal(record.worktreePath, WORKTREE)
+  assert.equal(record.branch, BRANCH)
+  assert.equal(record.sourceSessionId, SOURCE)
+  assert.deepEqual(record.execution, { provider: "dsh-remote" })
+  assert.equal(record.provider, "dsh-remote")
+  assert.equal(record.createdAt, 1700000000000)
+  assert.equal(record.lastCheckedAt, 1700000000000)
+  assert.equal(record.updatedAt, 1700000000000)
+  const persisted = readState(harness.profileDir).records
+  assert.equal(persisted.length, 1)
+  assert.equal(persisted[0].phase, "active")
+  assert.equal(persisted[0].remoteState, "present")
+  assert.equal(persisted[0].localState, "present")
+
+  const listed = await harness.coordinator.list()
+  assert.equal(listed.length, 1)
+  assert.equal(listed[0].sessionId, "session-handoff")
+  assert.equal(listed[0].phase, "active")
+  const repeated = await harness.coordinator.registerWorktree(input)
+  assert.deepEqual(repeated, record)
+  assert.equal(readState(harness.profileDir).records.length, 1)
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.runs.length, 0)
+
+  const unknownMirror = await harness.coordinator.registerWorktree({
+    ...input,
+    sessionId: "session-unknown-mirror",
+    localMirror: null,
+    sourceWorkspaceId: "ws-other",
+  })
+  assert.equal(unknownMirror.localMirror, null)
+  assert.equal(unknownMirror.localState, "unknown")
+  assert.equal(unknownMirror.sourceWorkspaceId, "ws-other")
+
+  await assert.rejects(
+    harness.coordinator.registerWorktree({ ...input, sessionId: "session-bad", worktreePath: "  " }),
+    (error) => error instanceof HandoffFailure && error.code === "INVALID_REGISTRATION",
+  )
+  await assert.rejects(
+    harness.coordinator.registerWorktree({ ...input, sessionId: " " }),
+    (error) => error instanceof HandoffFailure && error.code === "INVALID_IDENTITY",
+  )
+  await assert.rejects(
+    harness.coordinator.registerWorktree({
+      ...input,
+      sessionId: "session-bad-provider",
+      provider: "ssh",
+    }),
+    (error) => error instanceof HandoffFailure && error.code === "EXECUTION_REF_INVALID",
+  )
+  assert.equal(
+    readState(harness.profileDir).records.some((entry) => entry.sessionId === "session-bad"),
+    false,
+  )
+  assert.equal(harness.remote.world.cleanupCount, 0)
+})
+
+test("registerWorktree refuses to register a worktree whose record was already removed", async (t) => {
+  const harness = await removedHarness(t)
+  await assert.rejects(
+    harness.coordinator.registerWorktree({
+      sessionId: TARGET,
+      repository: REPO,
+      worktreePath: WORKTREE,
+      branch: BRANCH,
+      sourceSessionId: SOURCE,
+      machineId: MACHINE,
+      localMirror: MIRROR,
+    }),
+    (error) => error instanceof HandoffFailure && error.code === "CLEANUP_REMOVED",
+  )
+  assert.equal(harness.coordinator.get(TARGET).status, "removed")
+  assert.equal(readState(harness.profileDir).records[0].status, "removed")
+})
+
+test("archive records the archived phase and honors archiveCleanup=false before any remote cleanup", async (t) => {
+  const harness = await makeHarness({ settings: makeSettings({ archiveCleanup: false }) })
+  t.after(harness.cleanupDir)
+  await harness.archive()
+  const record = await waitFor(exists(harness, TARGET, "retained"), "disabled archive cleanup")
+  await waitFor(
+    () => {
+      try {
+        return readState(harness.profileDir).records[0]?.reason?.code === "ARCHIVE_CLEANUP_DISABLED"
+      } catch {
+        return false
+      }
+    },
+    "disabled archive cleanup persisted",
+  )
+  assert.equal(record.reason.code, "ARCHIVE_CLEANUP_DISABLED")
+  assert.equal(record.phase, "archived")
+  assert.equal(record.archivedAt, 1700000000000)
+  assert.equal(record.remoteState, "present")
+  assert.equal(record.localState, "present")
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  assert.equal(harness.remote.runs.length, 0)
+  const persisted = readState(harness.profileDir).records[0]
+  assert.equal(persisted.status, "retained")
+  assert.equal(persisted.reason.code, "ARCHIVE_CLEANUP_DISABLED")
+  assert.equal(persisted.phase, "archived")
+  assert.equal(persisted.archivedAt, 1700000000000)
+  assert.equal(persisted.remoteState, "present")
+  assert.equal(persisted.localState, "present")
+})
+
+test("keep wins over archiveCleanup=false and keeps the recorded worktree archived", async (t) => {
+  const harness = await makeHarness({
+    settings: makeSettings({ archiveCleanup: false }),
+    offline: true,
+  })
+  t.after(harness.cleanupDir)
+  const kept = await harness.coordinator.setKeep(TARGET, true)
+  assert.equal(kept.status, "retained")
+  assert.equal(kept.reason.code, "CLEANUP_KEPT")
+  assert.equal(kept.keep, true)
+  await harness.archive()
+  const archived = await waitFor(
+    () => {
+      const record = harness.coordinator.get(TARGET)
+      if (record?.phase !== "archived" || record?.archivedAt === undefined) return undefined
+      try {
+        const persistedRecord = readState(harness.profileDir).records[0]
+        return persistedRecord?.phase === "archived" &&
+          persistedRecord?.reason?.code === "CLEANUP_KEPT"
+          ? record
+          : undefined
+      } catch {
+        return undefined
+      }
+    },
+    "kept archived record",
+  )
+  assert.equal(archived.status, "retained")
+  assert.equal(archived.reason.code, "CLEANUP_KEPT")
+  assert.equal(archived.keep, true)
+  assert.equal(archived.phase, "archived")
+  assert.equal(archived.archivedAt, 1700000000000)
+  assert.equal(archived.remoteState, "not-applicable")
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  assert.equal(harness.remote.runs.length, 0)
+  const persisted = readState(harness.profileDir).records[0]
+  assert.equal(persisted.status, "retained")
+  assert.equal(persisted.reason.code, "CLEANUP_KEPT")
+  assert.equal(persisted.keep, true)
+  assert.equal(persisted.phase, "archived")
+})
+
+test("removing an archived worktree records phase, remote/local state and lastCheckedAt", async (t) => {
+  const harness = await makeHarness()
+  t.after(harness.cleanupDir)
+  await harness.archive()
+  const record = await waitFor(exists(harness, TARGET, "removed"), "removed record")
+  await waitFor(
+    () => {
+      try {
+        return readState(harness.profileDir).records[0]?.phase === "removed"
+      } catch {
+        return false
+      }
+    },
+    "removed state persisted",
+  )
+  assert.equal(record.phase, "removed")
+  assert.equal(record.remoteState, "removed")
+  assert.equal(record.localState, "present")
+  assert.equal(record.localMirror, MIRROR)
+  assert.equal(typeof record.archivedAt, "number")
+  assert.equal(record.lastCheckedAt, 1700000000000)
+  const persisted = readState(harness.profileDir).records[0]
+  assert.equal(persisted.phase, "removed")
+  assert.equal(persisted.remoteState, "removed")
+  assert.equal(persisted.localState, "present")
+  assert.equal(persisted.lastCheckedAt, 1700000000000)
+})
+
+test("manual cleanup retains an active or kept worktree without running remote commands", async (t) => {
+  const harness = await makeHarness()
+  t.after(harness.cleanupDir)
+  await harness.coordinator.registerWorktree({
+    sessionId: "session-active",
+    repository: REPO,
+    worktreePath: WORKTREE,
+    branch: BRANCH,
+    sourceSessionId: SOURCE,
+    machineId: MACHINE,
+    localMirror: MIRROR,
+    sourceWorkspaceId: "ws-active",
+  })
+  const active = await harness.coordinator.cleanup("session-active")
+  assert.equal(active.status, "retained")
+  assert.equal(active.reason.code, "CLEANUP_SESSION_ACTIVE")
+  assert.equal(active.phase, "active")
+  assert.equal(active.remoteState, "present")
+  assert.equal(active.localState, "present")
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.runs.length, 0)
+  assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  assert.equal(readState(harness.profileDir).records.some((entry) => entry.sessionId === "session-active" && entry.reason?.code === "CLEANUP_SESSION_ACTIVE"), true)
+
+  await harness.coordinator.setKeep(TARGET, true)
+  const kept = await harness.coordinator.cleanup(TARGET)
+  assert.equal(kept.status, "retained")
+  assert.equal(kept.reason.code, "CLEANUP_KEPT")
+  assert.equal(kept.keep, true)
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.runs.length, 0)
+  assert.equal(harness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  const persisted = readState(harness.profileDir).records.find((entry) => entry.sessionId === TARGET)
+  assert.equal(persisted.status, "retained")
+  assert.equal(persisted.reason.code, "CLEANUP_KEPT")
+  assert.equal(persisted.keep, true)
+})
+
+test("the quota enforcer runs after archive and reconnect attempts and its errors never block cleanup", async (t) => {
+  const harness = await makeHarness({ offline: true, workspaceId: "ws-quota" })
+  t.after(harness.cleanupDir)
+  const calls = []
+  harness.coordinator.setQuotaEnforcer((workspaceId) => {
+    calls.push(workspaceId)
+    throw new Error("quota enforcement failed")
+  })
+  await harness.archive()
+  const pending = await waitFor(exists(harness, TARGET, "pending"), "pending archived record")
+  await waitFor(() => calls.length >= 1, "quota enforcer after archive attempt")
+  assert.equal(pending.phase, "archived")
+  assert.equal(pending.sourceWorkspaceId, "ws-quota")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0], "ws-quota")
+
+  harness.coordinator.setQuotaEnforcer(async (workspaceId) => {
+    calls.push(workspaceId)
+    throw new Error("async quota enforcement failed")
+  })
+  harness.control.offline = false
+  await harness.emitStatus()
+  const removed = await waitFor(exists(harness, TARGET, "removed"), "removed after reconnect")
+  await waitFor(() => calls.length >= 2, "quota enforcer after reconnect attempt")
+  assert.equal(removed.phase, "removed")
+  assert.equal(removed.remoteState, "removed")
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1], "ws-quota")
+  assert.equal(harness.remote.world.cleanupCount, 1)
+  harness.coordinator.setQuotaEnforcer(undefined)
+  await harness.emitStatus()
+  assert.equal(calls.length, 2)
+})
+
+test("restore updates phase and state fields for a removed worktree", async (t) => {
+  const harness = await removedHarness(t)
+  const removed = harness.coordinator.get(TARGET)
+  assert.equal(removed.status, "removed")
+  assert.equal(removed.phase, "removed")
+  assert.equal(removed.remoteState, "removed")
+  assert.equal(removed.localState, "present")
+  assert.equal(typeof removed.lastCheckedAt, "number")
+  const restored = await harness.coordinator.restore(TARGET)
+  assert.equal(restored.status, "retained")
+  assert.equal(restored.reason.code, "WORKTREE_RESTORED")
+  assert.equal(restored.phase, "active")
+  assert.equal("archivedAt" in restored, false)
+  assert.equal(restored.remoteState, "present")
+  assert.equal(restored.localState, "present")
+  assert.equal(restored.keep, removed.keep)
+  assert.equal(restored.lastCheckedAt, 1700000000000)
+  await waitFor(
+    () => readState(harness.profileDir).records[0]?.reason?.code === "WORKTREE_RESTORED",
+    "restored state persisted",
+  )
+  const persisted = readState(harness.profileDir).records[0]
+  assert.equal(persisted.phase, "active")
+  assert.equal("archivedAt" in persisted, false)
+  assert.equal(persisted.remoteState, "present")
+  assert.equal(persisted.localState, "present")
+  assert.equal(persisted.lastCheckedAt, 1700000000000)
+})
+
+test("restore preserves keep and clears the archived phase even while the Session stays archived", async (t) => {
+  const original = await removedHarness(t)
+  original.dispose()
+  const stored = readState(original.profileDir).records[0]
+  writeState(original.profileDir, [{ ...stored, keep: true }])
+  const reopened = await makeHarness({
+    profileDir: original.profileDir,
+    prime: false,
+    remote: original.remote,
+    archived: [],
+  })
+  t.after(reopened.cleanupDir)
+  const cleanupBefore = reopened.remote.world.cleanupCount
+  const restored = await reopened.coordinator.restore(TARGET)
+  assert.equal(restored.status, "retained")
+  assert.equal(restored.reason.code, "WORKTREE_RESTORED")
+  assert.equal(restored.keep, true)
+  assert.equal(restored.phase, "active")
+  assert.equal(restored.remoteState, "present")
+  assert.equal(restored.localState, "present")
+  assert.equal(restored.lastCheckedAt, 1700000000000)
+  await waitFor(
+    () => readState(reopened.profileDir).records[0]?.reason?.code === "WORKTREE_RESTORED",
+    "restored keep persisted",
+  )
+  assert.equal(readState(reopened.profileDir).records[0].keep, true)
+  const kept = await reopened.coordinator.cleanup(TARGET)
+  assert.equal(kept.status, "retained")
+  assert.equal(kept.reason.code, "CLEANUP_KEPT")
+  assert.equal(kept.keep, true)
+  assert.equal(reopened.remote.world.cleanupCount, cleanupBefore)
+
+  const archivedBase = await removedHarness(t)
+  archivedBase.dispose()
+  const archivedSettings = makeSettings({ archiveCleanup: false })
+  const archivedHarness = await makeHarness({
+    profileDir: archivedBase.profileDir,
+    prime: false,
+    remote: archivedBase.remote,
+    archived: [TARGET],
+    settings: archivedSettings,
+  })
+  t.after(archivedHarness.cleanupDir)
+  archivedHarness.archived.add(TARGET)
+  const archivedRestored = await archivedHarness.coordinator.restore(TARGET)
+  assert.equal(archivedRestored.status, "retained")
+  assert.equal(archivedRestored.reason.code, "WORKTREE_RESTORED")
+  assert.equal(archivedRestored.phase, "active")
+  assert.equal("archivedAt" in archivedRestored, false)
+  assert.equal(archivedRestored.remoteState, "present")
+  assert.equal(archivedRestored.localState, "present")
+  assert.equal(archivedRestored.lastCheckedAt, 1700000000000)
+  await waitFor(
+    () => readState(archivedHarness.profileDir).records[0]?.reason?.code === "WORKTREE_RESTORED",
+    "archived restore persisted",
+  )
+  const persistedRestored = readState(archivedHarness.profileDir).records[0]
+  assert.equal(persistedRestored.phase, "active")
+  assert.equal("archivedAt" in persistedRestored, false)
+  await archivedHarness.archive()
+  const rearchived = await waitFor(exists(archivedHarness, TARGET, "retained"), "re-archived retained")
+  assert.equal(rearchived.reason.code, "ARCHIVE_CLEANUP_DISABLED")
+  assert.equal(rearchived.phase, "archived")
+  assert.equal(typeof rearchived.archivedAt, "number")
+  assert.equal(archivedHarness.remote.world.worktrees.some((entry) => entry.path === WORKTREE), true)
+  await waitFor(
+    () => readState(archivedHarness.profileDir).records[0]?.phase === "archived",
+    "re-archived persisted",
+  )
+  assert.equal(readState(archivedHarness.profileDir).records[0].reason.code, "ARCHIVE_CLEANUP_DISABLED")
+})
+
+function mirrorRemovedRecord(overrides = {}) {
+  return {
+    phase: "removed",
+    archivedAt: 1700000000000,
+    remoteState: "removed",
+    localState: "present",
+    localMirror: MIRROR,
+    sourceWorkspaceId: "ws-mirror",
+    lastCheckedAt: 1600000000000,
+    ...overrides,
+  }
+}
+
+test("cleanupLocalMirror deletes the unique mirror of a removed archived worktree and records localState removed", async (t) => {
+  const settings = makeSettings({ archiveCleanup: false, localMirrorCleanup: true })
+  const projects = [
+    makeProject(),
+    makeProject({ dir: "/mirror/other", remotePath: "/work/other", machineId: "m2" }),
+  ]
+  const harness = await seedRemoved(t, mirrorRemovedRecord(), { settings, projects })
+  assert.equal(harness.localDeletes.length, 0)
+  assert.equal(harness.remote.runs.length, 0)
+  await assert.rejects(
+    harness.coordinator.cleanupLocalMirror("  "),
+    (error) => error instanceof HandoffFailure && error.code === "INVALID_IDENTITY",
+  )
+  const missing = await harness.coordinator.cleanupLocalMirror("session-none")
+  assert.equal(missing.status, "blocked")
+  assert.equal(missing.reason.code, "CLEANUP_NOT_FOUND")
+  assert.equal(harness.localDeletes.length, 0)
+
+  const record = await harness.coordinator.cleanupLocalMirror(TARGET)
+  assert.deepEqual(harness.localDeletes, [
+    { localMirror: MIRROR, deleteSessions: false, force: false },
+  ])
+  assert.equal(record.status, "removed")
+  assert.equal(record.reason, null)
+  assert.equal(record.phase, "removed")
+  assert.equal(record.remoteState, "removed")
+  assert.equal(record.localState, "removed")
+  assert.equal(record.localMirror, MIRROR)
+  assert.equal(record.lastCheckedAt, 1700000000000)
+  assert.equal(record.updatedAt, 1700000000000)
+  assert.deepEqual(settings.calls.resolved, ["ws-mirror"])
+  assert.equal(harness.remote.runs.length, 0)
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  const persisted = readState(harness.profileDir).records.find((entry) => entry.sessionId === TARGET)
+  assert.equal(persisted.status, "removed")
+  assert.equal(persisted.phase, "removed")
+  assert.equal(persisted.remoteState, "removed")
+  assert.equal(persisted.localState, "removed")
+  assert.equal(persisted.localMirror, MIRROR)
+  assert.equal(persisted.reason, null)
+  assert.equal(persisted.lastCheckedAt, 1700000000000)
+})
+
+test("cleanupLocalMirror refuses every unsafe precondition without deleting the mirror", async (t) => {
+  const settings = () => makeSettings({ localMirrorCleanup: true })
+  const cases = [
+    {
+      name: "kept worktree",
+      overrides: mirrorRemovedRecord({ keep: true }),
+      options: { settings: settings() },
+      keep: true,
+      code: "CLEANUP_KEPT",
+    },
+    {
+      name: "active Session",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), archived: [] },
+      code: "CLEANUP_SESSION_ACTIVE",
+    },
+    {
+      name: "archived phase",
+      overrides: mirrorRemovedRecord({ phase: "archived" }),
+      options: { settings: settings() },
+      expectedPhase: "archived",
+      code: "WORKTREE_NOT_REMOVED",
+    },
+    {
+      name: "remote state present",
+      overrides: mirrorRemovedRecord({ remoteState: "present" }),
+      options: { settings: settings() },
+      expectedRemoteState: "present",
+      code: "WORKTREE_NOT_REMOVED",
+    },
+    {
+      name: "legacy removed record without phase or state",
+      overrides: { localMirror: MIRROR, sourceWorkspaceId: "ws-mirror" },
+      options: { settings: settings() },
+      legacy: true,
+      code: "WORKTREE_NOT_REMOVED",
+    },
+    {
+      name: "settings disabled",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: makeSettings({ localMirrorCleanup: false }) },
+      code: "LOCAL_MIRROR_CLEANUP_DISABLED",
+    },
+    {
+      name: "settings missing",
+      overrides: mirrorRemovedRecord(),
+      options: {},
+      code: "LOCAL_MIRROR_CLEANUP_DISABLED",
+    },
+    {
+      name: "settings unavailable",
+      overrides: mirrorRemovedRecord(),
+      options: {
+        settings: makeSettings(
+          { localMirrorCleanup: true },
+          { available: false, unavailableReason: "settings offline" },
+        ),
+      },
+      code: "SETTINGS_UNAVAILABLE",
+      message: "settings offline",
+    },
+    {
+      name: "settings resolution failure",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: makeSettings({}, { error: new Error("settings failed") }) },
+      code: "SETTINGS_UNAVAILABLE",
+    },
+    {
+      name: "mirror missing",
+      overrides: mirrorRemovedRecord({ localMirror: null }),
+      options: { settings: settings() },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "mirror unmatched",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "mirror matched more than once",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [makeProject(), makeProject()] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "mirror remote path mismatch",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [makeProject({ remotePath: "/work/other" })] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "legacy mirror entry with null machine id",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [makeProject({ machineId: null })] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "mirror entry with empty machine id",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [makeProject({ machineId: "" })] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "mirror machine mismatch",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [makeProject({ machineId: "m2" })] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "dshRemote service missing",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), noDshRemote: true },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "registered workspace path",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), workspaceList: [{ id: "ws-home", path: MIRROR }] },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "registered workspace environment directory",
+      overrides: mirrorRemovedRecord(),
+      options: {
+        settings: settings(),
+        workspaceList: [{ id: "ws-home", defaultEnvironmentId: "env-1" }],
+        workspaceEnvironments: {
+          async mainDirectory(id) {
+            return id === "env-1" ? MIRROR : "/elsewhere"
+          },
+        },
+      },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "another Session working in the mirror",
+      overrides: mirrorRemovedRecord(),
+      options: {
+        settings: settings(),
+        extraHeaders: [{ id: "session-other", cwd: MIRROR + "/nested" }],
+      },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "terminal working in the mirror",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), terminals: [{ id: "term-1", cwd: MIRROR }] },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "unreadable terminal list",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), terminals: [], terminalsError: true },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "unavailable Session list",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), noSessionQuery: true },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "missing local mirror deletion capability",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), noDeleteLocalMirror: true },
+      code: "CAPABILITY_MISSING",
+    },
+    {
+      name: "local mirror deletion failure",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), deleteLocalMirror: "error" },
+      deletes: 1,
+      code: "LOCAL_MIRROR_CLEANUP_FAILED",
+      message: "mirror deletion failed",
+    },
+  ]
+  for (const entry of cases) {
+    const harness = await seedRemoved(t, entry.overrides, entry.options)
+    const record = await harness.coordinator.cleanupLocalMirror(TARGET)
+    const expectedPhase = entry.legacy ? undefined : entry.expectedPhase ?? "removed"
+    const expectedRemoteState = entry.legacy
+      ? undefined
+      : entry.expectedRemoteState ?? "removed"
+    const expectedLocalState = entry.legacy
+      ? undefined
+      : entry.expectedLocalState ?? "present"
+    assert.equal(record.status, "removed", entry.name)
+    assert.equal(record.phase, expectedPhase, entry.name)
+    assert.equal(record.remoteState, expectedRemoteState, entry.name)
+    assert.equal(record.localState, expectedLocalState, entry.name)
+    assert.equal(record.keep, entry.keep, entry.name)
+    assert.equal(record.reason.code, entry.code, entry.name)
+    if (entry.message !== undefined) {
+      assert.equal(record.reason.message, entry.message, entry.name)
+    }
+    assert.equal(record.lastCheckedAt, 1700000000000, entry.name)
+    assert.equal(record.updatedAt, 1700000000000, entry.name)
+    assert.equal(harness.localDeletes.length, entry.deletes ?? 0, entry.name)
+    if (entry.deletes) {
+      assert.deepEqual(
+        harness.localDeletes[0],
+        { localMirror: MIRROR, deleteSessions: false, force: false },
+        entry.name,
+      )
+    }
+    assert.equal(harness.remote.runs.length, 0, entry.name)
+    assert.equal(harness.remote.world.cleanupCount, 0, entry.name)
+    const persisted = readState(harness.profileDir).records.find(
+      (item) => item.sessionId === TARGET,
+    )
+    assert.equal(persisted.status, "removed", entry.name)
+    assert.equal(persisted.phase, expectedPhase, entry.name)
+    assert.equal(persisted.remoteState, expectedRemoteState, entry.name)
+    assert.equal(persisted.localState, expectedLocalState, entry.name)
+    assert.equal(persisted.reason.code, entry.code, entry.name)
+    assert.equal(persisted.lastCheckedAt, 1700000000000, entry.name)
+  }
+})
+
+test("cleanupLocalMirror fails closed when the workspace registry cannot prove the mirror is unused", async (t) => {
+  const cases = [
+    { name: "missing registry", options: { noWorkspaceRegistry: true } },
+    { name: "unreadable registry", options: { workspaceListError: true } },
+    { name: "registry without a list capability", options: {}, mutate: (harness) => {
+      harness.services.workspaceRegistry.list = undefined
+    } },
+  ]
+  for (const entry of cases) {
+    const harness = await seedRemoved(t, mirrorRemovedRecord(), {
+      settings: makeSettings({ localMirrorCleanup: true }),
+      ...entry.options,
+    })
+    entry.mutate?.(harness)
+    const record = await harness.coordinator.cleanupLocalMirror(TARGET)
+    assert.equal(record.status, "removed", entry.name)
+    assert.equal(record.localState, "present", entry.name)
+    assert.equal(record.reason.code, "CAPABILITY_MISSING", entry.name)
+    assert.equal(harness.localDeletes.length, 0, entry.name)
+    assert.equal(harness.remote.runs.length, 0, entry.name)
+    const persisted = readState(harness.profileDir).records[0]
+    assert.equal(persisted.status, "removed", entry.name)
+    assert.equal(persisted.localState, "present", entry.name)
+    assert.equal(persisted.reason.code, "CAPABILITY_MISSING", entry.name)
+  }
+})
+
+test("no blank cleanup record is persisted for an archived Session without a verified worktree target", async (t) => {
+  const cases = [
+    { name: "unbound Session", options: { projects: [] } },
+    { name: "Session without a cwd", options: { targetCwd: null } },
+  ]
+  for (const entry of cases) {
+    const harness = await makeHarness({
+      settings: makeSettings({ archiveCleanup: false }),
+      ...entry.options,
+    })
+    t.after(harness.cleanupDir)
+    await harness.archive()
+    await settle(30)
+    assert.equal(harness.coordinator.get(TARGET), undefined, entry.name)
+    assert.equal(
+      fs.existsSync(path.join(harness.profileDir, "dsh-remote-worktree", "cleanup.json")),
+      false,
+      entry.name,
+    )
+    assert.equal(harness.remote.world.cleanupCount, 0, entry.name)
+    assert.equal(harness.remote.runs.length, 0, entry.name)
+    assert.equal(
+      harness.remote.world.worktrees.some((item) => item.path === WORKTREE),
+      true,
+      entry.name,
+    )
+  }
+})
+
+test("archive target resolution failures do not persist a record for an arbitrary archived Session", async (t) => {
+  const cases = [
+    { name: "CAPABILITY_MISSING", options: { noDshRemote: true } },
+    {
+      name: "ALIAS_UNUSABLE",
+      options: { projects: [makeProject({ alias: "" })] },
+    },
+    {
+      name: "SOURCE_AMBIGUOUS",
+      options: { projects: [makeProject(), makeProject()] },
+    },
+    {
+      name: "REMOTE_PATH_UNUSABLE",
+      options: { projects: [makeProject({ remotePath: "relative/worktree" })] },
+    },
+    {
+      name: "listRemoteProjects throws",
+      options: {
+        projects: () => {
+          throw new Error("projects offline")
+        },
+      },
+    },
+  ]
+  for (const entry of cases) {
+    const harness = await makeHarness(entry.options)
+    t.after(harness.cleanupDir)
+    await harness.archive()
+    await harness.settle(30)
+    assert.equal(harness.coordinator.get(TARGET), undefined, entry.name)
+    assert.equal(
+      fs.existsSync(path.join(harness.profileDir, "dsh-remote-worktree", "cleanup.json")),
+      false,
+      entry.name,
+    )
+    assert.equal(harness.remote.runs.length, 0, entry.name)
+    assert.equal(harness.remote.world.cleanupCount, 0, entry.name)
+  }
+})
+
+test("archive target resolution failure still blocks an existing record with a worktree identity", async (t) => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cleanup-"))
+  writeState(profileDir, [
+    {
+      version: 1,
+      sessionId: TARGET,
+      repository: REPO,
+      worktreePath: "",
+      branch: BRANCH,
+      sourceSessionId: SOURCE,
+      machineId: MACHINE,
+      status: "retained",
+      reason: { code: "WORKTREE_DIRTY", message: "dirty" },
+      attempts: 1,
+      updatedAt: 1600000000000,
+      phase: "active",
+      remoteState: "present",
+      localState: "unknown",
+    },
+  ])
+  const harness = await makeHarness({ profileDir, noDshRemote: true })
+  t.after(harness.cleanupDir)
+  await harness.archive()
+  const blocked = await waitFor(exists(harness, TARGET, "blocked"), "existing record blocked")
+  assert.equal(blocked.reason.code, "CAPABILITY_MISSING")
+  assert.equal(blocked.repository, REPO)
+  assert.equal(blocked.branch, BRANCH)
+  assert.equal(blocked.phase, "archived")
+  assert.equal(harness.remote.runs.length, 0)
+  await waitFor(persistedStatus(harness, "blocked"), "blocked persisted")
+})
+
+test("legacy blank cleanup records are marked not-applicable so they do not count toward space", async (t) => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cleanup-"))
+  writeState(profileDir, [
+    {
+      version: 1,
+      sessionId: TARGET,
+      repository: "",
+      worktreePath: "",
+      branch: "",
+      sourceSessionId: "",
+      machineId: null,
+      status: "retained",
+      reason: { code: "WORKTREE_DIRTY", message: "dirty" },
+      attempts: 1,
+      updatedAt: 1600000000000,
+    },
+    {
+      version: 1,
+      sessionId: "session-legacy-removed",
+      repository: "",
+      worktreePath: "",
+      branch: "",
+      sourceSessionId: "",
+      machineId: null,
+      status: "removed",
+      reason: null,
+      attempts: 1,
+      updatedAt: 1600000000000,
+      phase: "removed",
+      remoteState: "removed",
+      localState: "removed",
+    },
+  ])
+  const harness = await makeHarness({ profileDir, prime: false })
+  t.after(harness.cleanupDir)
+  const blank = harness.coordinator.get(TARGET)
+  assert.ok(blank)
+  assert.equal(blank.remoteState, "not-applicable")
+  assert.equal(blank.localState, "not-applicable")
+  const removed = harness.coordinator.get("session-legacy-removed")
+  assert.ok(removed)
+  assert.equal(removed.remoteState, "removed")
+  assert.equal(removed.localState, "removed")
+})
+
+test("a reconnect retry resolves archiveCleanup before touching a pending worktree", async (t) => {
+  const raw = { archiveCleanup: true }
+  const settings = makeSettings(raw)
+  const harness = await makeHarness({ offline: true, settings, workspaceId: "ws-b3" })
+  t.after(harness.cleanupDir)
+  await harness.archive()
+  const pending = await waitFor(exists(harness, TARGET, "pending"), "pending record")
+  assert.equal(pending.phase, "archived")
+  await waitFor(() => harness.control.closed >= 1, "first attempt finished")
+  await waitFor(persistedStatus(harness, "pending"), "pending persisted")
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.world.worktrees.some((item) => item.path === WORKTREE), true)
+
+  raw.archiveCleanup = false
+  harness.control.offline = false
+  await harness.emitStatus()
+  const retained = await waitFor(
+    () => {
+      const record = harness.coordinator.get(TARGET)
+      return record && record.status === "retained" && record.reason?.code === "ARCHIVE_CLEANUP_DISABLED"
+        ? record
+        : undefined
+    },
+    "retained after disabling archive cleanup",
+  )
+  assert.equal(retained.phase, "archived")
+  assert.equal(retained.attempts, 1)
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.runs.length, 0)
+  assert.equal(harness.remote.world.worktrees.some((item) => item.path === WORKTREE), true)
+  assert.deepEqual(settings.calls.resolved, ["ws-b3", "ws-b3"])
+  await waitFor(
+    () => {
+      const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+      return persisted?.status === "retained" && persisted?.reason?.code === "ARCHIVE_CLEANUP_DISABLED"
+    },
+    "retained persisted",
+  )
+  const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(persisted.phase, "archived")
+})
+
+test("startup retry resolves archiveCleanup before deleting a pending worktree", async (t) => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cleanup-"))
+  writeState(profileDir, [
+    {
+      version: 1,
+      sessionId: TARGET,
+      repository: REPO,
+      worktreePath: WORKTREE,
+      branch: BRANCH,
+      sourceSessionId: SOURCE,
+      machineId: MACHINE,
+      status: "pending",
+      reason: { code: "REMOTE_COMMAND_FAILED", message: "network unreachable" },
+      attempts: 1,
+      updatedAt: 1600000000000,
+      execution: { provider: "dsh-remote" },
+      provider: "dsh-remote",
+    },
+  ])
+  const settings = makeSettings({ archiveCleanup: false })
+  const harness = await makeHarness({ profileDir, prime: false, settings, workspaceId: "ws-start" })
+  t.after(harness.cleanupDir)
+  const retained = await waitFor(
+    () => {
+      const record = harness.coordinator.get(TARGET)
+      return record && record.status === "retained" && record.reason?.code === "ARCHIVE_CLEANUP_DISABLED"
+        ? record
+        : undefined
+    },
+    "startup retry retained with archive cleanup disabled",
+  )
+  assert.equal(retained.phase, "archived")
+  assert.equal(retained.archivedAt, 1700000000000)
+  assert.equal(retained.attempts, 1)
+  assert.deepEqual(settings.calls.resolved, ["ws-start"])
+  assert.equal(harness.remote.world.cleanupCount, 0)
+  assert.equal(harness.remote.runs.length, 0)
+  await waitFor(
+    () => {
+      const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+      return persisted?.status === "retained" && persisted?.reason?.code === "ARCHIVE_CLEANUP_DISABLED"
+    },
+    "startup retry retained persisted",
+  )
+  const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(persisted.phase, "archived")
+})
+
+test("manual cleanup normalizes padded machine identities", async (t) => {
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cleanup-"))
+  writeState(profileDir, [
+    removedRecord({
+      status: "retained",
+      reason: { code: "WORKTREE_DIRTY", message: "dirty" },
+      machineId: " m1 ",
+      phase: "archived",
+      archivedAt: 1700000000000,
+      remoteState: "present",
+      localState: "present",
+      localMirror: MIRROR,
+    }),
+  ])
+  const harness = await makeHarness({ profileDir })
+  t.after(harness.cleanupDir)
+  const record = await harness.coordinator.cleanup(TARGET)
+  assert.equal(record.status, "removed")
+  assert.equal(record.phase, "removed")
+  assert.equal(record.remoteState, "removed")
+  assert.equal(harness.remote.world.cleanupCount, 1)
+  assert.equal(harness.remote.world.worktrees.some((item) => item.path === WORKTREE), false)
+})
+
+test("cleanupLocalMirror matches machine identities with surrounding whitespace", async (t) => {
+  const harness = await seedRemoved(t, mirrorRemovedRecord({ machineId: " m1 " }), {
+    settings: makeSettings({ localMirrorCleanup: true }),
+    projects: [makeProject({ machineId: "m1" })],
+  })
+  const record = await harness.coordinator.cleanupLocalMirror(TARGET)
+  assert.equal(record.status, "removed")
+  assert.equal(record.localState, "removed")
+  assert.equal(record.reason, null)
+  assert.equal(harness.localDeletes.length, 1)
+  assert.deepEqual(harness.localDeletes[0], {
+    localMirror: MIRROR,
+    deleteSessions: false,
+    force: false,
+  })
+})
+
+test("cleanupLocalMirror refuses when deleteRemoteWorkspace reports the mirror was not removed", async (t) => {
+  const cases = [
+    {
+      name: "removedMirror false",
+      result: { ok: true, removedMirror: false },
+      localState: "present",
+      reason: "LOCAL_MIRROR_CLEANUP_FAILED",
+    },
+    {
+      name: "removedMirror true",
+      result: { ok: true, removedMirror: true },
+      localState: "removed",
+      reason: null,
+    },
+  ]
+  for (const entry of cases) {
+    const harness = await seedRemoved(t, mirrorRemovedRecord(), {
+      settings: makeSettings({ localMirrorCleanup: true }),
+      deleteLocalMirror: () => entry.result,
+    })
+    const record = await harness.coordinator.cleanupLocalMirror(TARGET)
+    assert.equal(harness.localDeletes.length, 1, entry.name)
+    assert.deepEqual(
+      harness.localDeletes[0],
+      { localMirror: MIRROR, deleteSessions: false, force: false },
+      entry.name,
+    )
+    assert.equal(record.status, "removed", entry.name)
+    assert.equal(record.phase, "removed", entry.name)
+    assert.equal(record.remoteState, "removed", entry.name)
+    assert.equal(record.localState, entry.localState, entry.name)
+    assert.equal(record.reason === null ? null : record.reason.code, entry.reason, entry.name)
+    assert.equal(harness.remote.runs.length, 0, entry.name)
+    assert.equal(harness.remote.world.cleanupCount, 0, entry.name)
+    const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+    assert.equal(persisted.status, "removed", entry.name)
+    assert.equal(persisted.phase, "removed", entry.name)
+    assert.equal(persisted.remoteState, "removed", entry.name)
+    assert.equal(persisted.localState, entry.localState, entry.name)
+    assert.equal(persisted.reason === null ? null : persisted.reason.code, entry.reason, entry.name)
+  }
+})
+
+test("cleanupLocalMirror auto mode needs a positive quota and stays independent of the manual switch", async (t) => {
+  const projects = [
+    makeProject(),
+    makeProject({ dir: "/mirror/other", remotePath: "/work/other", machineId: "m2" }),
+  ]
+  const autoSettings = makeSettings({ archiveCleanup: false, localMirrorCleanup: false, localMirrorQuotaGiB: 1 })
+  const auto = await seedRemoved(t, mirrorRemovedRecord(), { settings: autoSettings, projects })
+  const removed = await auto.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  assert.equal(removed.localState, "removed")
+  assert.equal(removed.reason, null)
+  assert.equal(removed.status, "removed")
+  assert.equal(auto.localDeletes.length, 1)
+  assert.deepEqual(auto.localDeletes[0], { localMirror: MIRROR, deleteSessions: false, force: false })
+  assert.deepEqual(autoSettings.calls.resolved, ["ws-mirror"])
+  const autoPersisted = readState(auto.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(autoPersisted.localState, "removed")
+
+  const manualSettings = makeSettings({ archiveCleanup: false, localMirrorCleanup: false, localMirrorQuotaGiB: 1 })
+  const manual = await seedRemoved(t, mirrorRemovedRecord(), { settings: manualSettings, projects })
+  const blocked = await manual.coordinator.cleanupLocalMirror(TARGET)
+  assert.equal(blocked.localState, "present")
+  assert.equal(blocked.reason.code, "LOCAL_MIRROR_CLEANUP_DISABLED")
+  assert.equal(manual.localDeletes.length, 0)
+
+  const manualOnlySettings = makeSettings({ archiveCleanup: false, localMirrorCleanup: true, localMirrorQuotaGiB: 0 })
+  const manualOnly = await seedRemoved(t, mirrorRemovedRecord(), { settings: manualOnlySettings, projects })
+  const manualRemoved = await manualOnly.coordinator.cleanupLocalMirror(TARGET)
+  assert.equal(manualRemoved.localState, "removed")
+  assert.equal(manualOnly.localDeletes.length, 1)
+
+  const autoBlockedSettings = makeSettings({ archiveCleanup: false, localMirrorCleanup: true, localMirrorQuotaGiB: 0 })
+  const autoBlocked = await seedRemoved(t, mirrorRemovedRecord(), { settings: autoBlockedSettings, projects })
+  const autoOutcome = await autoBlocked.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  assert.equal(autoOutcome.localState, "present")
+  assert.equal(autoOutcome.reason.code, "LOCAL_MIRROR_QUOTA_DISABLED")
+  assert.equal(
+    autoOutcome.reason.message,
+    "Automatic local mirror cleanup is disabled by the effective local mirror quota; the mirror was left in place.",
+  )
+  assert.equal(autoBlocked.localDeletes.length, 0)
+})
+
+test("cleanupLocalMirror auto mode reports quota-disabled and settings failures without deleting the mirror", async (t) => {
+  const cases = [
+    {
+      name: "quota zero",
+      options: { settings: makeSettings({ localMirrorQuotaGiB: 0 }), projects: [makeProject()] },
+      code: "LOCAL_MIRROR_QUOTA_DISABLED",
+    },
+    {
+      name: "quota missing",
+      options: { settings: makeSettings({ localMirrorQuotaGiB: undefined }), projects: [makeProject()] },
+      code: "LOCAL_MIRROR_QUOTA_DISABLED",
+    },
+    {
+      name: "quota fractional",
+      options: { settings: makeSettings({ localMirrorQuotaGiB: 0.5 }), projects: [makeProject()] },
+      code: "LOCAL_MIRROR_QUOTA_DISABLED",
+    },
+    {
+      name: "settings missing",
+      options: { projects: [makeProject()] },
+      code: "LOCAL_MIRROR_QUOTA_DISABLED",
+    },
+    {
+      name: "settings unavailable",
+      options: {
+        settings: makeSettings(
+          { localMirrorQuotaGiB: 1 },
+          { available: false, unavailableReason: "settings offline" },
+        ),
+        projects: [makeProject()],
+      },
+      code: "SETTINGS_UNAVAILABLE",
+      message: "settings offline",
+    },
+    {
+      name: "settings resolution failure",
+      options: { settings: makeSettings({}, { error: new Error("settings failed") }), projects: [makeProject()] },
+      code: "SETTINGS_UNAVAILABLE",
+      message: "The worktree settings are unavailable; the worktree was left in place.",
+    },
+    {
+      name: "settings handoff failure",
+      options: {
+        settings: makeSettings({}, { error: new HandoffFailure("SETTINGS_INVALID", "invalid settings file") }),
+        projects: [makeProject()],
+      },
+      code: "SETTINGS_INVALID",
+      message: "invalid settings file",
+    },
+  ]
+  for (const entry of cases) {
+    const harness = await seedRemoved(t, mirrorRemovedRecord(), entry.options)
+    const record = await harness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+    assert.equal(record.status, "removed", entry.name)
+    assert.equal(record.localState, "present", entry.name)
+    assert.equal(record.reason.code, entry.code, entry.name)
+    if (entry.message !== undefined) {
+      assert.equal(record.reason.message, entry.message, entry.name)
+    }
+    assert.equal(record.lastCheckedAt, 1700000000000, entry.name)
+    assert.equal(record.updatedAt, 1700000000000, entry.name)
+    assert.equal(harness.localDeletes.length, 0, entry.name)
+    assert.equal(harness.remote.world.cleanupCount, 0, entry.name)
+    const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+    assert.equal(persisted.localState, "present", entry.name)
+    assert.equal(persisted.reason.code, entry.code, entry.name)
+  }
+})
+
+test("cleanupLocalMirror auto mode keeps every safety gate", async (t) => {
+  const settings = () => makeSettings({ localMirrorQuotaGiB: 1, localMirrorCleanup: false })
+  const cases = [
+    {
+      name: "kept worktree",
+      overrides: mirrorRemovedRecord({ keep: true }),
+      options: { settings: settings() },
+      code: "CLEANUP_KEPT",
+    },
+    {
+      name: "active Session",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), archived: [] },
+      code: "CLEANUP_SESSION_ACTIVE",
+    },
+    {
+      name: "archived phase",
+      overrides: mirrorRemovedRecord({ phase: "archived" }),
+      options: { settings: settings() },
+      code: "WORKTREE_NOT_REMOVED",
+    },
+    {
+      name: "remote state present",
+      overrides: mirrorRemovedRecord({ remoteState: "present" }),
+      options: { settings: settings() },
+      code: "WORKTREE_NOT_REMOVED",
+    },
+    {
+      name: "mirror missing",
+      overrides: mirrorRemovedRecord({ localMirror: null }),
+      options: { settings: settings() },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "mirror unmatched",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), projects: [makeProject({ dir: "/mirror/other" })] },
+      code: "CLEANUP_MIRROR_UNAVAILABLE",
+    },
+    {
+      name: "registered workspace path",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), workspaceList: [{ id: "ws-home", path: MIRROR }] },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "terminal working in the mirror",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), terminals: [{ id: "term-1", cwd: MIRROR }] },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "another Session working in the mirror",
+      overrides: mirrorRemovedRecord(),
+      options: {
+        settings: settings(),
+        extraHeaders: [{ id: "session-other", cwd: MIRROR + "/nested" }],
+      },
+      code: "LOCAL_MIRROR_IN_USE",
+    },
+    {
+      name: "missing local mirror deletion capability",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), noDeleteLocalMirror: true },
+      code: "CAPABILITY_MISSING",
+    },
+    {
+      name: "local mirror deletion failure",
+      overrides: mirrorRemovedRecord(),
+      options: { settings: settings(), deleteLocalMirror: "error" },
+      deletes: 1,
+      code: "LOCAL_MIRROR_CLEANUP_FAILED",
+      message: "mirror deletion failed",
+    },
+  ]
+  for (const entry of cases) {
+    const harness = await seedRemoved(t, entry.overrides, entry.options)
+    const record = await harness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+    assert.equal(record.status, "removed", entry.name)
+    assert.equal(record.localState, "present", entry.name)
+    assert.equal(record.reason.code, entry.code, entry.name)
+    if (entry.message !== undefined) {
+      assert.equal(record.reason.message, entry.message, entry.name)
+    }
+    assert.equal(record.keep, entry.overrides.keep, entry.name)
+    assert.equal(harness.localDeletes.length, entry.deletes ?? 0, entry.name)
+    assert.equal(harness.remote.world.cleanupCount, 0, entry.name)
+    const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+    assert.equal(persisted.localState, "present", entry.name)
+    assert.equal(persisted.reason.code, entry.code, entry.name)
+  }
+})
+
+test("cleanupLocalMirror auto mode never triggers the local mirror quota notifier", async (t) => {
+  const settings = makeSettings({ archiveCleanup: false, localMirrorQuotaGiB: 1 })
+  const harness = await seedRemoved(t, mirrorRemovedRecord(), {
+    settings,
+    projects: [makeProject()],
+  })
+  const calls = []
+  harness.coordinator.setLocalMirrorQuotaEnforcer((scope) => {
+    calls.push(scope)
+  })
+  const record = await harness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  assert.equal(record.localState, "removed")
+  assert.equal(harness.localDeletes.length, 1)
+  await settle()
+  assert.deepEqual(calls, [])
+  const blockedHarness = await seedRemoved(t, mirrorRemovedRecord(), {
+    settings: makeSettings({ archiveCleanup: false, localMirrorQuotaGiB: 0 }),
+    projects: [makeProject()],
+  })
+  blockedHarness.coordinator.setLocalMirrorQuotaEnforcer((scope) => {
+    calls.push(scope)
+  })
+  const blocked = await blockedHarness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  assert.equal(blocked.reason.code, "LOCAL_MIRROR_QUOTA_DISABLED")
+  await settle()
+  assert.deepEqual(calls, [])
+})
+
+test("the local mirror quota notifier fires after archive, removal confirmation and manual cleanup, dedupes in flight, and swallows errors", async (t) => {
+  const harness = await makeHarness({
+    offline: true,
+    workspaceId: "ws-local-quota",
+    settings: makeSettings({ localMirrorQuotaGiB: 1 }),
+  })
+  t.after(harness.cleanupDir)
+  const calls = []
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  harness.coordinator.setLocalMirrorQuotaEnforcer((scope) => {
+    calls.push(scope)
+    if (calls.length === 1) throw new Error("sync local quota failure")
+    if (calls.length === 2) return Promise.reject(new Error("async local quota failure"))
+    return gate
+  })
+  await harness.archive()
+  const pending = await waitFor(exists(harness, TARGET, "pending"), "pending archived record")
+  await waitFor(() => calls.length >= 2, "local mirror quota notifier after archive attempt")
+  assert.equal(pending.sourceWorkspaceId, "ws-local-quota")
+  assert.deepEqual(calls.slice(0, 2), [null, "ws-local-quota"])
+
+  harness.control.offline = false
+  await harness.emitStatus()
+  const removed = await waitFor(exists(harness, TARGET, "removed"), "removed after reconnect")
+  await waitFor(() => calls.length >= 3, "local mirror quota notifier after removal confirmation")
+  assert.equal(removed.phase, "removed")
+  assert.equal(removed.remoteState, "removed")
+  assert.equal(calls.includes(null), true)
+  assert.equal(calls.includes("ws-local-quota"), true)
+  const beforeDedup = calls.length
+  await harness.coordinator.cleanup(TARGET)
+  assert.equal(calls.length, beforeDedup, "in-flight scopes are not notified twice")
+  release()
+  await settle()
+  await harness.coordinator.cleanup(TARGET)
+  await waitFor(() => calls.length > beforeDedup, "local mirror quota notifier after manual cleanup")
+  assert.equal(calls.slice(-2).includes(null), true)
+  assert.equal(calls.slice(-2).includes("ws-local-quota"), true)
+  const afterManual = calls.length
+  harness.coordinator.setLocalMirrorQuotaEnforcer(undefined)
+  await harness.coordinator.cleanup(TARGET)
+  await settle()
+  assert.equal(calls.length, afterManual)
+})
+
+function sparseMirror(dirPath, bytes) {
+  fs.mkdirSync(dirPath, { recursive: true })
+  const file = path.join(dirPath, "blob.bin")
+  fs.writeFileSync(file, "")
+  if (process.platform === "win32") {
+    execFileSync("fsutil", ["sparse", "setflag", file], { stdio: "ignore" })
+  }
+  fs.truncateSync(file, bytes)
+  return dirPath
+}
+
+test("cleanupLocalMirror serializes concurrent manual and auto calls and keeps concurrent field updates", async (t) => {
+  const gate = makeGate()
+  let deleteCalls = 0
+  const settings = makeSettings({ archiveCleanup: false, localMirrorCleanup: true, localMirrorQuotaGiB: 1 })
+  const harness = await seedRemoved(t, mirrorRemovedRecord(), {
+    settings,
+    projects: [makeProject()],
+    deleteLocalMirror: async () => {
+      deleteCalls += 1
+      if (deleteCalls > 1) throw new Error("the local mirror was deleted twice")
+      await gate.promise
+      return { ok: true }
+    },
+  })
+  const manualCall = harness.coordinator.cleanupLocalMirror(TARGET)
+  const autoCall = harness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  await waitFor(() => harness.localDeletes.length === 1, "the gated local mirror deletion")
+  await settle()
+  assert.equal(harness.localDeletes.length, 1)
+  assert.equal(deleteCalls, 1)
+  assert.equal(await harness.coordinator.dismiss(TARGET), true)
+  assert.equal(harness.coordinator.get(TARGET).noticeDismissed, true)
+  gate.resolve()
+  const [manual, auto] = await Promise.all([manualCall, autoCall])
+  assert.equal(deleteCalls, 1)
+  assert.equal(harness.localDeletes.length, 1)
+  for (const record of [manual, auto]) {
+    assert.equal(record.status, "removed")
+    assert.equal(record.phase, "removed")
+    assert.equal(record.remoteState, "removed")
+    assert.equal(record.localState, "removed")
+    assert.equal(record.reason, null)
+    assert.equal(record.noticeDismissed, true)
+    assert.equal(record.lastCheckedAt, 1700000000000)
+  }
+  const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(persisted.localState, "removed")
+  assert.equal(persisted.reason, null)
+  assert.equal(persisted.noticeDismissed, true)
+})
+
+test("cleanupLocalMirror success is not overwritten by a concurrent refused caller", async (t) => {
+  const gate = makeGate()
+  const settings = makeSettings({ archiveCleanup: false, localMirrorCleanup: false, localMirrorQuotaGiB: 1 })
+  let deleteCalls = 0
+  const harness = await seedRemoved(t, mirrorRemovedRecord(), {
+    settings,
+    projects: [makeProject()],
+    deleteLocalMirror: async () => {
+      deleteCalls += 1
+      if (deleteCalls > 1) throw new Error("the local mirror was deleted twice")
+      await gate.promise
+      return { ok: true }
+    },
+  })
+  const autoCall = harness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  const manualCall = harness.coordinator.cleanupLocalMirror(TARGET)
+  await waitFor(() => harness.localDeletes.length === 1, "the auto local mirror deletion")
+  gate.resolve()
+  const [auto, manual] = await Promise.all([autoCall, manualCall])
+  assert.equal(deleteCalls, 1)
+  assert.equal(harness.localDeletes.length, 1)
+  assert.equal(auto.localState, "removed")
+  assert.equal(auto.reason, null)
+  assert.equal(manual.localState, "removed")
+  assert.equal(manual.reason, null)
+  assert.equal(harness.coordinator.get(TARGET).localState, "removed")
+  assert.equal(harness.coordinator.get(TARGET).reason, null)
+  const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(persisted.localState, "removed")
+  assert.equal(persisted.reason, null)
+
+  const secondSettings = makeSettings({
+    archiveCleanup: false,
+    localMirrorCleanup: false,
+    localMirrorQuotaGiB: 1,
+  })
+  const second = await seedRemoved(t, mirrorRemovedRecord(), {
+    settings: secondSettings,
+    projects: [makeProject()],
+  })
+  const refusedCall = second.coordinator.cleanupLocalMirror(TARGET)
+  const succeedingCall = second.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  const [refused, succeeded] = await Promise.all([refusedCall, succeedingCall])
+  assert.equal(second.localDeletes.length, 1)
+  assert.equal(refused.reason.code, "LOCAL_MIRROR_CLEANUP_DISABLED")
+  assert.equal(succeeded.localState, "removed")
+  assert.equal(succeeded.reason, null)
+  assert.equal(second.coordinator.get(TARGET).localState, "removed")
+  assert.equal(second.coordinator.get(TARGET).reason, null)
+  const secondPersisted = readState(second.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(secondPersisted.localState, "removed")
+  assert.equal(secondPersisted.reason, null)
+})
+
+test("cleanupLocalMirror is idempotent after the mirror is removed", async (t) => {
+  const settings = makeSettings({ archiveCleanup: false, localMirrorCleanup: true, localMirrorQuotaGiB: 1 })
+  const harness = await seedRemoved(t, mirrorRemovedRecord(), {
+    settings,
+    projects: [makeProject()],
+  })
+  const first = await harness.coordinator.cleanupLocalMirror(TARGET)
+  assert.equal(first.localState, "removed")
+  assert.equal(harness.localDeletes.length, 1)
+  const before = JSON.stringify(readState(harness.profileDir))
+  harness.archived.delete(TARGET)
+  settings.calls.resolved.length = 0
+  const manualAgain = await harness.coordinator.cleanupLocalMirror(TARGET)
+  const autoAgain = await harness.coordinator.cleanupLocalMirror(TARGET, { auto: true })
+  assert.equal(manualAgain.localState, "removed")
+  assert.equal(manualAgain.reason, null)
+  assert.equal(autoAgain.localState, "removed")
+  assert.equal(autoAgain.reason, null)
+  assert.equal(harness.localDeletes.length, 1)
+  assert.equal(settings.calls.resolved.length, 0)
+  assert.equal(JSON.stringify(readState(harness.profileDir)), before)
+})
+
+test("SpaceCoordinator global and workspace local quota passes share one cleanup coordinator safely", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cleanup-space-"))
+  t.after(() => {
+    try {
+      fs.rmSync(root, { recursive: true, force: true })
+    } catch {
+      /* best effort for a test directory */
+    }
+  })
+  const mirrorDir = sparseMirror(path.join(root, "mirror"), 1100 * 1024 * 1024)
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-cleanup-"))
+  writeState(profileDir, [
+    removedRecord(
+      mirrorRemovedRecord({
+        localMirror: mirrorDir,
+        sourceWorkspaceId: "ws-scope",
+        archivedAt: 100,
+      }),
+    ),
+  ])
+  const gate = makeGate()
+  let deleteCalls = 0
+  const settings = makeSettings({ archiveCleanup: false, localMirrorCleanup: false, localMirrorQuotaGiB: 1 })
+  const harness = await makeHarness({
+    profileDir,
+    prime: false,
+    settings,
+    projects: [makeProject({ dir: mirrorDir })],
+    deleteLocalMirror: async () => {
+      deleteCalls += 1
+      if (deleteCalls > 1) throw new Error("the local mirror was deleted twice")
+      await gate.promise
+      return { ok: true }
+    },
+  })
+  t.after(harness.cleanupDir)
+  const space = new SpaceCoordinator({
+    ctx: harness.ctx,
+    settings,
+    cleanup: harness.coordinator,
+    now: () => 1700000000000,
+  })
+  let cleanupEntries = 0
+  let markSecondEntry
+  const secondEntry = new Promise((resolve) => {
+    markSecondEntry = resolve
+  })
+  const originalCleanupLocalMirror = harness.coordinator.cleanupLocalMirror
+  harness.coordinator.cleanupLocalMirror = async function (...args) {
+    cleanupEntries += 1
+    if (cleanupEntries === 2) markSecondEntry()
+    return originalCleanupLocalMirror.apply(this, args)
+  }
+  t.after(() => {
+    harness.coordinator.cleanupLocalMirror = originalCleanupLocalMirror
+  })
+  const globalPass = space.enforceLocalMirrorQuota(null)
+  const workspacePass = space.enforceLocalMirrorQuota("ws-scope")
+  await waitFor(() => harness.localDeletes.length === 1, "the Space local mirror deletion")
+  await waitFor(() => cleanupEntries === 2, "both Space passes to enter cleanupLocalMirror")
+  await secondEntry
+  assert.equal(cleanupEntries, 2)
+  assert.equal(harness.localDeletes.length, 1)
+  gate.resolve()
+  const [globalResult, workspaceResult] = await Promise.all([globalPass, workspacePass])
+  assert.equal(deleteCalls, 1)
+  assert.equal(harness.localDeletes.length, 1)
+  assert.equal(cleanupEntries, 2)
+  for (const result of [globalResult, workspaceResult]) {
+    assert.equal(result.stoppedReason, "within-quota")
+    assert.equal(result.retained.includes(TARGET), false)
+  }
+  const finalRecord = harness.coordinator.get(TARGET)
+  assert.equal(finalRecord.localState, "removed")
+  assert.equal(finalRecord.reason, null)
+  const persisted = readState(harness.profileDir).records.find((item) => item.sessionId === TARGET)
+  assert.equal(persisted.localState, "removed")
+  assert.equal(persisted.reason, null)
 })

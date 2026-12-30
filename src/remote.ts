@@ -4,7 +4,7 @@
  */
 
 import { SSH_ALIAS_PATTERN, parseSettingsPatch } from './config.js'
-import type { ExecutionRef } from './types.js'
+import type { ExecutionRef, WorktreeStage, WorktreeStageState } from './types.js'
 
 /** The pool's output cap and this module's fail-closed capture check share one limit. */
 const MAX_OUTPUT = 200000
@@ -40,6 +40,8 @@ export const RECORD_MARKERS = {
   addFailed: '__RWT_ADD_FAILED__',
   addUnverified: '__RWT_ADD_UNVERIFIED__',
   submoduleFailed: '__RWT_SUBMODULE_FAILED__',
+  submoduleDetail: '__RWT_SUBMODULE_DETAIL__',
+  submoduleDetailEnd: '__RWT_SUBMODULE_DETAIL_END__',
   recordFailed: '__RWT_RECORD_FAILED__',
   recoverTreeCount: '__RWT_RECOVER_TREE_COUNT__',
   recoverBranchElsewhere: '__RWT_RECOVER_BRANCH_ELSEWHERE__',
@@ -187,6 +189,78 @@ export interface WorktreeDetails extends WorktreeResult, WorktreeBaseline {}
 /** Quote one argument for a POSIX shell. */
 export function shq(value: string): string {
   return `'${String(value).replace(/'/g, "'\\''")}'`
+}
+
+/** Bound the Git submodule error kept for the caller; the remote script bounds it again. */
+const SUBMODULE_FAILURE_DETAIL_LIMIT = 4000
+
+/**
+ * Keep a readable Git submodule failure while removing credentials, URL userinfo, control
+ * characters, and marker tokens; long details keep their key fatal lines and stay bounded.
+ */
+export function sanitizeSubmoduleFailure(input: string): string {
+  const text = String(input ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b[@-_]/g, '')
+    .replace(/\t/g, ' ')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\b((?:proxy-)?authorization\s*:\s*)[^\r\n]+/gi, '$1[redacted]')
+    .replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@"']+@/g, '$1')
+    .replace(/\b[a-z0-9._-]+:[^/\s@]+@(?=[a-z0-9.-]+:)/gi, '')
+    .replace(/\b((?:bearer\s+)[a-z0-9._~+/=-]{8,}|(?:basic\s+)[a-z0-9+/]{8,}={0,2})/gi, (match) =>
+      match.replace(/\s+\S+$/, ' [redacted]'),
+    )
+    .replace(
+      /([?&#](?:[a-z0-9_-]*(?:token|password|passwd|secret|credential|signature|authorization|auth|key)[a-z0-9_-]*|sig)=)[^&#\s"'`<>)]*/gi,
+      '$1[redacted]',
+    )
+    .replace(/\b((?:password|passwd|token|secret|api[_-]?key)\s*=\s*)(?!\[redacted\])[^\s&"'`<>)\]]+/gi, '$1[redacted]')
+    .replace(/__RWT_[A-Za-z0-9_]*__/g, '[marker]')
+  const lines = text.split('\n').map((line) => line.replace(/ +$/g, ''))
+  while (lines.length > 0 && lines[0] === '') lines.shift()
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+  const full = lines.join('\n')
+  if (full.length <= SUBMODULE_FAILURE_DETAIL_LIMIT) return full
+  const important = lines.filter((line) =>
+    /\b(?:fatal|error|aborting|failed to clone|unable to access|could not resolve|permission denied|repository not found)\b/i.test(
+      line,
+    ),
+  )
+  const source = important.length > 0 ? important : lines
+  const budget = SUBMODULE_FAILURE_DETAIL_LIMIT - 16
+  let kept = ''
+  for (const line of source) {
+    if (line === '') continue
+    const candidate = kept === '' ? line : `${kept}\n${line}`
+    if (candidate.length > budget) continue
+    kept = candidate
+  }
+  if (kept === '') {
+    const first = source.find((line) => line !== '') ?? full
+    kept = first.slice(0, budget)
+  }
+  return `${kept}\n[truncated]`
+}
+
+/** Split a submodule failure frame from the markers the outcome decision reads. */
+function parseSubmoduleFailure(stdout: string): { text: string; detail: string } {
+  const failed = RECORD_MARKERS.submoduleFailed
+  const startMarker = RECORD_MARKERS.submoduleDetail
+  const endMarker = RECORD_MARKERS.submoduleDetailEnd
+  const failedAt = stdout.indexOf(failed)
+  if (failedAt < 0) return { text: stdout, detail: '' }
+  const startAt = stdout.indexOf(startMarker, failedAt + failed.length)
+  if (startAt < 0) return { text: stdout, detail: '' }
+  const contentStart = startAt + startMarker.length
+  const endAt = stdout.lastIndexOf(endMarker)
+  if (endAt < contentStart) {
+    return { text: stdout.slice(0, startAt), detail: '' }
+  }
+  const detail = stdout.slice(contentStart, endAt)
+  const text = stdout.slice(0, startAt) + stdout.slice(endAt + endMarker.length)
+  return { text, detail: sanitizeSubmoduleFailure(detail) }
 }
 
 export function normalizeRemotePath(value: string): string {
@@ -940,7 +1014,7 @@ function scanScript(options: {
  * scan in both modes, so a record that appears while the operation is prepared stops it before
  * anything is created.
  */
-function operationScript(options: {
+export function operationScript(options: {
   readonly repo: string
   readonly worktreePath: string
   readonly branch: string
@@ -988,8 +1062,108 @@ function operationScript(options: {
   const addTarget = baseFromBranch ? '"$basecommit"' : 'HEAD'
   // Submodules are initialized inside the lock after the tree is verified and before the creation
   // record is published, so a failed init never records a complete worktree; a retry re-runs it.
+  // Existing source modules are cloned locally first (hardlinking objects when possible), so a new
+  // worktree neither fetches them again nor makes a second full copy; anything not reused falls back
+  // to the normal recursive update, whose failure detail is returned through a marker frame.
+  const submoduleHelper = submodules
+    ? [
+        "rwt_safe_rel() {",
+        "case \"$1\" in ''|/*|-*|*/|*//*|*[!A-Za-z0-9._/-]*) return 1;; esac;",
+        "case \"/$1/\" in *'/../'*|*'/./'*) return 1;; esac;",
+        "return 0;",
+        "};",
+        "rwt_resolve_url() {",
+        "rwt_u_super=$1; rwt_u_raw=$2;",
+        "case \"$rwt_u_raw\" in .|..|./*|../*) ;; *) printf '%s' \"$rwt_u_raw\"; return 0;; esac;",
+        "rwt_u_sep=$(printf '\\037');",
+        "case \"$rwt_u_raw\" in *\"$rwt_u_sep\"*) return 1;; esac;",
+        "rwt_u_nl=$(printf '\\nx'); rwt_u_nl=${rwt_u_nl%x};",
+        "case \"$rwt_u_raw\" in *\"$rwt_u_nl\"*) return 1;; esac;",
+        "rwt_u_branch=$(git -C \"$rwt_u_super\" symbolic-ref --quiet --short HEAD 2>/dev/null) || rwt_u_branch=;",
+        "rwt_u_remote=;",
+        "if [ -n \"$rwt_u_branch\" ]; then rwt_u_remote=$(git -C \"$rwt_u_super\" config --get \"branch.$rwt_u_branch.remote\" 2>/dev/null) || rwt_u_remote=; fi;",
+        "[ -n \"$rwt_u_remote\" ] || rwt_u_remote=origin;",
+        "rwt_u_base=$(git -C \"$rwt_u_super\" config --get \"remote.$rwt_u_remote.url\" 2>/dev/null) || rwt_u_base=;",
+        "if [ -z \"$rwt_u_base\" ]; then rwt_u_base=$(git -C \"$rwt_u_super\" config --get remote.origin.url 2>/dev/null) || rwt_u_base=; fi;",
+        "if [ -z \"$rwt_u_base\" ]; then rwt_u_base=$(cd \"$rwt_u_super\" 2>/dev/null && pwd -P) || return 1; fi;",
+        "case \"$rwt_u_base\" in *\"$rwt_u_nl\"*) return 1;; esac;",
+        "case \"$rwt_u_base\" in */) ;; *) rwt_u_base=\"$rwt_u_base/\" ;; esac;",
+        "rwt_u_tmp=$(mktemp 2>/dev/null) || return 1;",
+        "if ! printf '%s%s' \"$rwt_u_base\" \"$rwt_u_raw\" | tr '/' '\\n' > \"$rwt_u_tmp\" 2>/dev/null; then rm -f \"$rwt_u_tmp\" 2>/dev/null; return 1; fi;",
+        "rwt_u_stack='|';",
+        "while IFS= read -r rwt_u_seg || [ -n \"$rwt_u_seg\" ]; do",
+        "case \"$rwt_u_seg\" in '.' ) ;; '..') if [ \"$rwt_u_stack\" != '|' ]; then rwt_u_stack=${rwt_u_stack%$rwt_u_sep*}; fi;; *) rwt_u_stack=\"$rwt_u_stack$rwt_u_sep$rwt_u_seg\";; esac;",
+        "done < \"$rwt_u_tmp\";",
+        "rm -f \"$rwt_u_tmp\" 2>/dev/null;",
+        "[ \"$rwt_u_stack\" != '|' ] || return 1;",
+        "rwt_u_out=${rwt_u_stack#|};",
+        "rwt_u_out=${rwt_u_out#$rwt_u_sep};",
+        "printf '%s' \"$rwt_u_out\" | tr \"$rwt_u_sep\" '/';",
+        "};",
+        "rwt_seed_submodules() {",
+        "rwt_s_super=$1; rwt_s_source=$2; rwt_s_depth=$3;",
+        "[ \"$rwt_s_depth\" -le 8 ] || return 0;",
+        "[ -f \"$rwt_s_super/.gitmodules\" ] || return 0;",
+        "rwt_s_list=$(mktemp 2>/dev/null) || return 0;",
+        "if ! git -C \"$rwt_s_super\" config -f \"$rwt_s_super/.gitmodules\" --get-regexp '^submodule\\..*\\.path$' > \"$rwt_s_list\" 2>/dev/null; then rm -f \"$rwt_s_list\" 2>/dev/null; return 0; fi;",
+        "while IFS=' ' read -r rwt_s_key rwt_s_sub || [ -n \"$rwt_s_key\" ]; do",
+        "[ -n \"$rwt_s_key\" ] && [ -n \"$rwt_s_sub\" ] || continue;",
+        "rwt_s_name=${rwt_s_key#submodule.}; rwt_s_name=${rwt_s_name%.path};",
+        "rwt_safe_rel \"$rwt_s_sub\" || continue;",
+        "rwt_safe_rel \"$rwt_s_name\" || continue;",
+        "rwt_s_src=\"$rwt_s_source/$rwt_s_sub\"; rwt_s_dest=\"$rwt_s_super/$rwt_s_sub\";",
+        "[ -e \"$rwt_s_src/.git\" ] || continue;",
+        "[ ! -e \"$rwt_s_dest/.git\" ] || continue;",
+        "[ ! -L \"$rwt_s_dest\" ] || continue;",
+        "if [ -e \"$rwt_s_dest\" ] && { [ ! -d \"$rwt_s_dest\" ] || [ -n \"$(ls -A \"$rwt_s_dest\" 2>/dev/null)\" ]; }; then continue; fi;",
+        "rwt_s_srcgd=$(git -C \"$rwt_s_src\" rev-parse --absolute-git-dir 2>/dev/null) || continue;",
+        "rwt_s_wtgd=$(git -C \"$rwt_s_super\" rev-parse --absolute-git-dir 2>/dev/null) || continue;",
+        "rwt_s_destgd=\"$rwt_s_wtgd/modules/$rwt_s_name\";",
+        "[ ! -e \"$rwt_s_destgd\" ] || continue;",
+        "rwt_s_entry=$(git -C \"$rwt_s_super\" ls-files --stage -- \"$rwt_s_sub\" 2>/dev/null | head -n 1);",
+        "[ -n \"$rwt_s_entry\" ] || continue;",
+        "rwt_s_mode=${rwt_s_entry%% *}; rwt_s_rest=${rwt_s_entry#* }; rwt_s_sha=${rwt_s_rest%% *};",
+        "[ \"$rwt_s_mode\" = 160000 ] || continue;",
+        "case \"$rwt_s_sha\" in ''|*[!0-9a-f]*) continue;; esac;",
+        "git --git-dir=\"$rwt_s_srcgd\" cat-file -e \"$rwt_s_sha^{commit}\" 2>/dev/null || continue;",
+        "rwt_s_raw=$(git -C \"$rwt_s_super\" config -f \"$rwt_s_super/.gitmodules\" --get \"submodule.$rwt_s_name.url\" 2>/dev/null) || continue;",
+        "[ -n \"$rwt_s_raw\" ] || continue;",
+        "rwt_s_url=$(rwt_resolve_url \"$rwt_s_super\" \"$rwt_s_raw\") || continue;",
+        "[ -n \"$rwt_s_url\" ] || continue;",
+        "mkdir -p \"$rwt_s_wtgd/modules\" 2>/dev/null || continue;",
+        "mkdir -p \"$(dirname \"$rwt_s_destgd\")\" 2>/dev/null || continue;",
+        "mkdir -p \"$(dirname \"$rwt_s_dest\")\" 2>/dev/null || continue;",
+        "if ! git clone -q --local --no-recurse-submodules --separate-git-dir \"$rwt_s_destgd\" -- \"$rwt_s_srcgd\" \"$rwt_s_dest\" 2>/dev/null; then",
+        "rm -rf -- \"$rwt_s_dest\" \"$rwt_s_destgd\" 2>/dev/null;",
+        "continue;",
+        "fi;",
+        "if ! git -C \"$rwt_s_dest\" -c submodule.recurse=false checkout -q --detach \"$rwt_s_sha\" 2>/dev/null || ! git -C \"$rwt_s_dest\" config remote.origin.url \"$rwt_s_url\" 2>/dev/null; then",
+        "rm -rf -- \"$rwt_s_dest\" \"$rwt_s_destgd\" 2>/dev/null;",
+        "continue;",
+        "fi;",
+        "if [ -n \"$rwt_seedlog\" ]; then printf '%s\\n%s\\n' \"$rwt_s_dest\" \"$rwt_s_destgd\" >> \"$rwt_seedlog\" 2>/dev/null || { rm -rf -- \"$rwt_s_dest\" \"$rwt_s_destgd\" 2>/dev/null; continue; }; fi;",
+        "( rwt_seed_submodules \"$rwt_s_dest\" \"$rwt_s_src\" \"$((rwt_s_depth + 1))\" ) < /dev/null;",
+        "done < \"$rwt_s_list\";",
+        "rm -f \"$rwt_s_list\" 2>/dev/null;",
+        "};",
+        "rwt_submodules() {",
+        "rwt_seedlog=$(mktemp 2>/dev/null) || rwt_seedlog=;",
+        "if [ -n \"$rwt_seedlog\" ]; then ( rwt_seed_submodules \"$path\" \"$repo\" 1 ) < /dev/null; fi;",
+        "if rwt_detail=$(git -C \"$path\" submodule update --init --recursive 2>&1 >/dev/null); then",
+        "[ -z \"$rwt_seedlog\" ] || rm -f \"$rwt_seedlog\" 2>/dev/null;",
+        "return 0;",
+        "fi;",
+        "if [ -n \"$rwt_seedlog\" ]; then",
+        "while IFS= read -r rwt_clean || [ -n \"$rwt_clean\" ]; do [ -n \"$rwt_clean\" ] && rm -rf -- \"$rwt_clean\" 2>/dev/null; done < \"$rwt_seedlog\";",
+        "rm -f \"$rwt_seedlog\" 2>/dev/null;",
+        "fi;",
+        "rwt_detail=$(printf '%s' \"$rwt_detail\" | dd bs=1 count=24000 2>/dev/null) || :;",
+        "return 1;",
+        "};",
+      ].join(' ')
+    : ''
   const submoduleCheck = submodules
-    ? `if ! git -C "$path" submodule update --init --recursive >/dev/null 2>&1; then printf ${RECORD_MARKERS.submoduleFailed}; return 0; fi;`
+    ? `if ! rwt_submodules; then printf ${RECORD_MARKERS.submoduleFailed}; if [ -n "$rwt_detail" ]; then printf ${RECORD_MARKERS.submoduleDetail}; printf '%s' "$rwt_detail"; printf ${RECORD_MARKERS.submoduleDetailEnd}; fi; return 0; fi;`
     : ''
  return [
     `rwt_records() {`,
@@ -1008,6 +1182,7 @@ function operationScript(options: {
     `if [ "$digest" != "$expected" ]; then printf ${RECORD_MARKERS.recordsChanged}; return 1; fi;`,
     `return 0;`,
     `};`,
+    submoduleHelper,
    `rwt_operation() {`,
     `repo=${shq(repo)}; path=${shq(worktreePath)}; branch=${shq(branch)}; claim=${shq(claimPath)}; created=${shq(createdPath)}; base=${shq(basePath)}; basepayload=${shq(basePayload)}; basebranch=${shq(baseBranch)}; basecommit=${shq(baseCommit)}; root=${shq(recordRoot)}; container=${shq(container)}; payload=${shq(payload)}; nonce=${shq(nonce)}; expected=${shq(expected)};`,
     `if ! command -v flock >/dev/null 2>&1; then printf ${RECORD_MARKERS.flockMissing}; return 0; fi;`,
@@ -2325,6 +2500,11 @@ export interface EnsureWorktreeOptions {
   readonly execution?: ExecutionRef | null
   /** Include the verified repository and baseline in the result. */
   readonly reportBaseline?: boolean
+  /**
+   * The observer of real preparation/checkout/submodule boundaries. A throwing observer never
+   * changes the creation outcome; it is called at the boundary the Host actually observed.
+   */
+  readonly onStage?: (stage: WorktreeStage, state: WorktreeStageState, reason?: string) => void
 }
 
 export function ensureRemoteWorktree(
@@ -2366,6 +2546,15 @@ export async function ensureRemoteWorktree(
   const execution =
     options.execution === undefined || options.execution === null ? null : assertExecutionSnapshot(options.execution)
   const reportBaseline = options.reportBaseline === true
+  const onStage = typeof options.onStage === 'function' ? options.onStage : null
+  const emitStage = (stage: WorktreeStage, state: WorktreeStageState, reason?: string): void => {
+    if (!onStage) return
+    try {
+      onStage(stage, state, reason)
+    } catch {
+      /* progress reporting is best-effort and never changes the creation outcome */
+    }
+  }
   const session = String(sourceSessionId ?? '')
   if (session.length === 0) {
     throw new HandoffFailure('INVALID_IDENTITY', 'The source Session identity is empty.')
@@ -2605,7 +2794,13 @@ export async function ensureRemoteWorktree(
   }
   if (reuse) {
     const result: WorktreeResult = { worktreePath, branch, created: false }
-    if (!reportBaseline) return result
+    const finishReuse = <T extends WorktreeResult>(value: T): T => {
+      emitStage('prepare', 'done')
+      emitStage('checkout', 'skipped', 'already-created')
+      emitStage('submodules', 'skipped', submodules ? 'already-created' : 'disabled')
+      return value
+    }
+    if (!reportBaseline) return finishReuse(result)
     const stored = await run(runner, inspectScript({ claimPath, createdPath, basePath }), signal)
     const baseline = parseBaseRecord(between(stored.stdout, RECORD_MARKERS.baseFile, RECORD_MARKERS.baseEnd))
     const verified = baseline && sameIdentity(baseline, expected) ? baseline : null
@@ -2616,7 +2811,7 @@ export async function ensureRemoteWorktree(
       baseCommit: verified?.baseCommit ?? null,
       execution: verified?.execution ?? execution,
     }
-    return details
+    return finishReuse(details)
   }
 
   const headCommand =
@@ -2665,6 +2860,8 @@ export async function ensureRemoteWorktree(
       )
     : ''
 
+  emitStage('prepare', 'done')
+  emitStage('checkout', 'running')
   const outcome = await run(
     runner,
     operationScript({
@@ -2688,7 +2885,23 @@ export async function ensureRemoteWorktree(
     }),
     signal,
   )
-  const text = outcome.stdout
+  const parsedOutcome = parseSubmoduleFailure(outcome.stdout)
+  const text = parsedOutcome.text
+  if (text.includes(RECORD_MARKERS.created)) {
+    emitStage('checkout', 'done')
+    if (submodules) emitStage('submodules', 'done')
+    else emitStage('submodules', 'skipped', 'disabled')
+  } else if (text.includes(RECORD_MARKERS.recovered)) {
+    emitStage('checkout', 'skipped', 'already-created')
+    if (submodules) emitStage('submodules', 'done')
+    else emitStage('submodules', 'skipped', 'disabled')
+  } else if (text.includes(RECORD_MARKERS.reused)) {
+    emitStage('checkout', 'skipped', 'already-created')
+    emitStage('submodules', 'skipped', submodules ? 'already-created' : 'disabled')
+  } else if (text.includes(RECORD_MARKERS.submoduleFailed)) {
+    emitStage('checkout', 'done')
+    emitStage('submodules', 'failed')
+  }
   const finish = (created: boolean): WorktreeResult | WorktreeDetails => {
     const result: WorktreeResult = { worktreePath, branch, created }
     if (!reportBaseline) return result
@@ -2803,9 +3016,10 @@ export async function ensureRemoteWorktree(
     )
   }
   if (text.includes(RECORD_MARKERS.submoduleFailed)) {
+    const detail = parsedOutcome.detail
     throw new HandoffFailure(
       'WORKTREE_SUBMODULE_FAILED',
-      `The submodules of the worktree at "${worktreePath}" could not be initialized; its creation record was not written.`,
+      `The submodules of the worktree at "${worktreePath}" could not be initialized; its creation record was not written.${detail === '' ? '' : `\n${detail}`}`,
     )
   }
   if (text.includes(RECORD_MARKERS.recordFailed)) {

@@ -20,7 +20,7 @@
     "check": "tsc --noEmit",
     "build": "tsc -p tsconfig.json && node scripts/strip-module-marker.mjs",
     "prepack": "npm run build",
-    "test": "node --test test/remote.test.mjs test/session.test.mjs test/host.test.mjs test/client.test.mjs test/cleanup.test.mjs test/config.test.mjs test/ssh.test.mjs test/execution.test.mjs test/tools.test.mjs"
+    "test": "node --test test/remote.test.mjs test/session.test.mjs test/host.test.mjs test/client.test.mjs test/cleanup.test.mjs test/config.test.mjs test/ssh.test.mjs test/execution.test.mjs test/tools.test.mjs test/space.test.mjs"
   },
   "devDependencies": {
     "typescript": "~5.9.3",

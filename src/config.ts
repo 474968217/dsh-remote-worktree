@@ -12,6 +12,7 @@ import type {
   PartialWorktreeSettings,
   SettingsFile,
   SettingsScope,
+  WorktreeSettingKey,
   WorktreeSettings,
 } from './types.js'
 
@@ -23,20 +24,59 @@ export const EXECUTION_MODES: readonly ExecutionMode[] = ['auto', 'dsh-remote', 
 /** One SSH config alias only: no user@host, path, whitespace, control character, or leading '-'. */
 export const SSH_ALIAS_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/
 
+/** The largest accepted retention quota in GiB. */
+export const MAX_QUOTA_GIB = 1048576
+
 export const DEFAULT_WORKTREE_SETTINGS: WorktreeSettings = Object.freeze({
   executionMode: 'auto' as const,
   sshAlias: '',
   submodules: false,
   baseBranch: '',
+  archiveCleanup: true,
+  quotaGiB: 0,
+  localMirrorQuotaGiB: 0,
+  localMirrorCleanup: false,
 })
 
-const SETTING_KEYS: readonly string[] = ['executionMode', 'sshAlias', 'submodules', 'baseBranch']
-const SETTINGS_FILE_KEYS: readonly string[] = ['version', 'global', 'workspaces']
+const SETTING_KEYS: readonly string[] = [
+  'executionMode',
+  'sshAlias',
+  'submodules',
+  'baseBranch',
+  'archiveCleanup',
+  'quotaGiB',
+  'localMirrorQuotaGiB',
+  'localMirrorCleanup',
+]
+const SETTINGS_FILE_KEYS: readonly string[] = ['version', 'revision', 'global', 'workspaces']
 const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const MAX_WORKSPACE_ID_LENGTH = 256
 const MAX_BASE_BRANCH_LENGTH = 255
 const SETTINGS_UNAVAILABLE_MESSAGE =
   'The worktree settings are unavailable, so settings cannot be read or changed.'
+
+interface SettingsPatch {
+  executionMode?: ExecutionMode
+  sshAlias?: string
+  submodules?: boolean
+  baseBranch?: string
+  archiveCleanup?: boolean
+  quotaGiB?: number
+  localMirrorQuotaGiB?: number
+  localMirrorCleanup?: boolean
+}
+
+export interface SettingsMutationOptions {
+  /** Reject the write with SETTINGS_CONFLICT unless the stored revision matches this value. */
+  readonly expectedRevision?: number
+}
+
+export interface WorkspaceSettingsChanges {
+  /** Workspace layer fields to set in this mutation. */
+  readonly patch?: PartialWorktreeSettings
+  /** Workspace layer fields to remove in this mutation; must not overlap with the patch. */
+  readonly clear?: readonly WorktreeSettingKey[]
+}
 
 export interface ResolvedSettings {
   readonly settings: WorktreeSettings
@@ -62,6 +102,15 @@ function serviceOf(ctx: any, name: string): any {
 
 export function isValidSshAlias(value: unknown): value is string {
   return typeof value === 'string' && SSH_ALIAS_PATTERN.test(value)
+}
+
+/** A retention quota is 0 (disabled) or a positive integer number of GiB up to MAX_QUOTA_GIB. */
+export function isValidQuotaGiB(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_QUOTA_GIB
+}
+
+function isValidRevision(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
 function isValidWorkspaceId(value: unknown): value is string {
@@ -98,12 +147,7 @@ export function parseSettingsPatch(value: unknown): PartialWorktreeSettings | nu
   for (const key of Object.keys(value)) {
     if (!SETTING_KEYS.includes(key)) return null
   }
-  const patch: {
-    executionMode?: ExecutionMode
-    sshAlias?: string
-    submodules?: boolean
-    baseBranch?: string
-  } = {}
+  const patch: SettingsPatch = {}
   if (hasOwn(value, 'executionMode')) {
     const mode = value.executionMode
     if (typeof mode !== 'string' || !(EXECUTION_MODES as readonly string[]).includes(mode)) return null
@@ -123,6 +167,22 @@ export function parseSettingsPatch(value: unknown): PartialWorktreeSettings | nu
     if (!isValidBaseBranch(value.baseBranch)) return null
     patch.baseBranch = value.baseBranch
   }
+  if (hasOwn(value, 'archiveCleanup')) {
+    if (typeof value.archiveCleanup !== 'boolean') return null
+    patch.archiveCleanup = value.archiveCleanup
+  }
+  if (hasOwn(value, 'quotaGiB')) {
+    if (!isValidQuotaGiB(value.quotaGiB)) return null
+    patch.quotaGiB = value.quotaGiB
+  }
+  if (hasOwn(value, 'localMirrorQuotaGiB')) {
+    if (!isValidQuotaGiB(value.localMirrorQuotaGiB)) return null
+    patch.localMirrorQuotaGiB = value.localMirrorQuotaGiB
+  }
+  if (hasOwn(value, 'localMirrorCleanup')) {
+    if (typeof value.localMirrorCleanup !== 'boolean') return null
+    patch.localMirrorCleanup = value.localMirrorCleanup
+  }
   return patch
 }
 
@@ -133,6 +193,11 @@ export function parseSettingsFile(value: unknown): SettingsFile | null {
     if (!SETTINGS_FILE_KEYS.includes(key)) return null
   }
   if (value.version !== SETTINGS_VERSION) return null
+  let revision = 0
+  if (hasOwn(value, 'revision')) {
+    if (!isValidRevision(value.revision)) return null
+    revision = value.revision
+  }
   let globalPatch: PartialWorktreeSettings = {}
   if (hasOwn(value, 'global')) {
     const parsed = parseSettingsPatch(value.global)
@@ -151,6 +216,7 @@ export function parseSettingsFile(value: unknown): SettingsFile | null {
   }
   return {
     version: SETTINGS_VERSION,
+    revision,
     global: completeWorktreeSettings(globalPatch),
     workspaces,
   }
@@ -162,20 +228,23 @@ function completeWorktreeSettings(patch: PartialWorktreeSettings): WorktreeSetti
     sshAlias: patch.sshAlias ?? DEFAULT_WORKTREE_SETTINGS.sshAlias,
     submodules: patch.submodules ?? DEFAULT_WORKTREE_SETTINGS.submodules,
     baseBranch: patch.baseBranch ?? DEFAULT_WORKTREE_SETTINGS.baseBranch,
+    archiveCleanup: patch.archiveCleanup ?? DEFAULT_WORKTREE_SETTINGS.archiveCleanup,
+    quotaGiB: patch.quotaGiB ?? DEFAULT_WORKTREE_SETTINGS.quotaGiB,
+    localMirrorQuotaGiB: patch.localMirrorQuotaGiB ?? DEFAULT_WORKTREE_SETTINGS.localMirrorQuotaGiB,
+    localMirrorCleanup: patch.localMirrorCleanup ?? DEFAULT_WORKTREE_SETTINGS.localMirrorCleanup,
   }
 }
 
 function orderedPatch(patch: PartialWorktreeSettings): PartialWorktreeSettings {
-  const ordered: {
-    executionMode?: ExecutionMode
-    sshAlias?: string
-    submodules?: boolean
-    baseBranch?: string
-  } = {}
+  const ordered: SettingsPatch = {}
   if (patch.executionMode !== undefined) ordered.executionMode = patch.executionMode
   if (patch.sshAlias !== undefined) ordered.sshAlias = patch.sshAlias
   if (patch.submodules !== undefined) ordered.submodules = patch.submodules
   if (patch.baseBranch !== undefined) ordered.baseBranch = patch.baseBranch
+  if (patch.archiveCleanup !== undefined) ordered.archiveCleanup = patch.archiveCleanup
+  if (patch.quotaGiB !== undefined) ordered.quotaGiB = patch.quotaGiB
+  if (patch.localMirrorQuotaGiB !== undefined) ordered.localMirrorQuotaGiB = patch.localMirrorQuotaGiB
+  if (patch.localMirrorCleanup !== undefined) ordered.localMirrorCleanup = patch.localMirrorCleanup
   return ordered
 }
 
@@ -197,6 +266,12 @@ export function mergeWorktreeSettings(
     sshAlias: workspace.sshAlias ?? global.sshAlias ?? DEFAULT_WORKTREE_SETTINGS.sshAlias,
     submodules: workspace.submodules ?? global.submodules ?? DEFAULT_WORKTREE_SETTINGS.submodules,
     baseBranch: workspace.baseBranch ?? global.baseBranch ?? DEFAULT_WORKTREE_SETTINGS.baseBranch,
+    archiveCleanup: workspace.archiveCleanup ?? global.archiveCleanup ?? DEFAULT_WORKTREE_SETTINGS.archiveCleanup,
+    quotaGiB: workspace.quotaGiB ?? global.quotaGiB ?? DEFAULT_WORKTREE_SETTINGS.quotaGiB,
+    localMirrorQuotaGiB:
+      workspace.localMirrorQuotaGiB ?? global.localMirrorQuotaGiB ?? DEFAULT_WORKTREE_SETTINGS.localMirrorQuotaGiB,
+    localMirrorCleanup:
+      workspace.localMirrorCleanup ?? global.localMirrorCleanup ?? DEFAULT_WORKTREE_SETTINGS.localMirrorCleanup,
   }
 }
 
@@ -207,6 +282,7 @@ function cloneSettingsFile(file: SettingsFile): SettingsFile {
   }
   return {
     version: SETTINGS_VERSION,
+    revision: file.revision,
     global: completeWorktreeSettings(file.global),
     workspaces,
   }
@@ -219,6 +295,7 @@ function canonicalSettingsFile(file: SettingsFile): SettingsFile {
   }
   return {
     version: SETTINGS_VERSION,
+    revision: file.revision,
     global: completeWorktreeSettings(file.global),
     workspaces,
   }
@@ -227,9 +304,51 @@ function canonicalSettingsFile(file: SettingsFile): SettingsFile {
 function defaultSettingsFile(): SettingsFile {
   return {
     version: SETTINGS_VERSION,
+    revision: 0,
     global: completeWorktreeSettings({}),
     workspaces: {},
   }
+}
+
+function parseMutationOptions(options: unknown): number | undefined {
+  if (options === undefined) return undefined
+  if (!isObject(options)) {
+    throw new HandoffFailure('SETTINGS_INVALID', 'The settings update options are not valid.')
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== 'expectedRevision') {
+      throw new HandoffFailure('SETTINGS_INVALID', 'The settings update options contain unsupported fields.')
+    }
+  }
+  if (!hasOwn(options, 'expectedRevision') || options.expectedRevision === undefined) return undefined
+  if (!isValidRevision(options.expectedRevision)) {
+    throw new HandoffFailure('SETTINGS_INVALID', 'The expected settings revision must be a non-negative integer.')
+  }
+  return options.expectedRevision
+}
+
+function assertExpectedRevision(expectedRevision: number | undefined, actualRevision: number): void {
+  if (expectedRevision !== undefined && expectedRevision !== actualRevision) {
+    throw new HandoffFailure(
+      'SETTINGS_CONFLICT',
+      'The worktree settings changed since the revision that was read; reload the settings before saving.',
+    )
+  }
+}
+
+function parseClearFields(fields: unknown): readonly WorktreeSettingKey[] {
+  if (!Array.isArray(fields) || fields.length === 0) {
+    throw new HandoffFailure('SETTINGS_INVALID', 'At least one workspace setting field is required.')
+  }
+  const keys: WorktreeSettingKey[] = []
+  for (const field of fields) {
+    if (typeof field !== 'string' || !SETTING_KEYS.includes(field)) {
+      throw new HandoffFailure('SETTINGS_INVALID', 'The workspace settings clear request contains an unsupported field.')
+    }
+    const key = field as WorktreeSettingKey
+    if (!keys.includes(key)) keys.push(key)
+  }
+  return keys
 }
 
 /**
@@ -384,18 +503,24 @@ export class SettingsStore {
     return { settings, scope }
   }
 
-  /** Replace the global layer; rejected patches never touch memory or the file. */
-  async updateGlobal(patch: PartialWorktreeSettings): Promise<SettingsFile> {
+  /**
+   * Replace the global layer; rejected patches never touch memory or the file. Supplying
+   * expectedRevision rejects a stale write with SETTINGS_CONFLICT before anything changes.
+   */
+  async updateGlobal(patch: PartialWorktreeSettings, options?: SettingsMutationOptions): Promise<SettingsFile> {
     await this.ready
     const parsed = parseSettingsPatch(patch)
     if (parsed === null) {
       throw new HandoffFailure('SETTINGS_INVALID', 'The settings update contains unsupported or invalid fields.')
     }
+    const expectedRevision = parseMutationOptions(options)
     return this.enqueue(async () => {
       this.assertAvailable()
       const previous = cloneSettingsFile(this.file)
+      assertExpectedRevision(expectedRevision, previous.revision)
       const next: SettingsFile = {
         version: SETTINGS_VERSION,
+        revision: previous.revision + 1,
         global: mergeWorktreeSettings(previous.global, parsed),
         workspaces: previous.workspaces,
       }
@@ -410,7 +535,11 @@ export class SettingsStore {
    * Merge one workspace layer. A known stable workspace id is required; an unknown or unsafe
    * id is rejected instead of creating a layer keyed by a path or a guessed value.
    */
-  async updateWorkspace(workspaceId: string, patch: PartialWorktreeSettings): Promise<SettingsFile> {
+  async updateWorkspace(
+    workspaceId: string,
+    patch: PartialWorktreeSettings,
+    options?: SettingsMutationOptions,
+  ): Promise<SettingsFile> {
     await this.ready
     if (!isValidWorkspaceId(workspaceId)) {
       throw new HandoffFailure('SETTINGS_INVALID', 'A known workspace identity is required to save workspace settings.')
@@ -419,9 +548,11 @@ export class SettingsStore {
     if (parsed === null) {
       throw new HandoffFailure('SETTINGS_INVALID', 'The settings update contains unsupported or invalid fields.')
     }
+    const expectedRevision = parseMutationOptions(options)
     return this.enqueue(async () => {
       this.assertAvailable()
       const previous = cloneSettingsFile(this.file)
+      assertExpectedRevision(expectedRevision, previous.revision)
       const merged = parseSettingsPatch({
         ...(previous.workspaces[workspaceId] ?? {}),
         ...parsed,
@@ -434,6 +565,121 @@ export class SettingsStore {
       else workspaces[workspaceId] = orderedPatch(merged)
       const next: SettingsFile = {
         version: SETTINGS_VERSION,
+        revision: previous.revision + 1,
+        global: previous.global,
+        workspaces,
+      }
+      await this.persist(next)
+      this.file = next
+      this.fileExists = true
+      return cloneSettingsFile(next)
+    })
+  }
+
+  /**
+   * Clear selected override fields from one workspace layer. Removing every remaining field
+   * deletes the workspace layer so the all values inherit from the global layer again.
+   */
+  async clearWorkspaceFields(
+    workspaceId: string,
+    fields: readonly WorktreeSettingKey[],
+    options?: SettingsMutationOptions,
+  ): Promise<SettingsFile> {
+    await this.ready
+    if (!isValidWorkspaceId(workspaceId)) {
+      throw new HandoffFailure('SETTINGS_INVALID', 'A known workspace identity is required to clear workspace settings.')
+    }
+    const keys = parseClearFields(fields)
+    const expectedRevision = parseMutationOptions(options)
+    return this.enqueue(async () => {
+      this.assertAvailable()
+      const previous = cloneSettingsFile(this.file)
+      assertExpectedRevision(expectedRevision, previous.revision)
+      const target = previous.workspaces[workspaceId]
+      if (target === undefined) return cloneSettingsFile(previous)
+      const layer: Record<string, unknown> = { ...target }
+      for (const field of keys) delete layer[field]
+      const remaining = parseSettingsPatch(layer)
+      if (remaining === null) {
+        throw new HandoffFailure('SETTINGS_INVALID', 'The workspace settings update is not valid.')
+      }
+      const remainingKeys = Object.keys(remaining)
+      const changed =
+        remainingKeys.length === 0 ||
+        JSON.stringify(orderedPatch(target)) !== JSON.stringify(orderedPatch(remaining))
+      if (!changed) return cloneSettingsFile(previous)
+      const workspaces: Record<string, PartialWorktreeSettings> = { ...previous.workspaces }
+      if (remainingKeys.length === 0) delete workspaces[workspaceId]
+      else workspaces[workspaceId] = orderedPatch(remaining)
+      const next: SettingsFile = {
+        version: SETTINGS_VERSION,
+        revision: previous.revision + 1,
+        global: previous.global,
+        workspaces,
+      }
+      await this.persist(next)
+      this.file = next
+      this.fileExists = true
+      return cloneSettingsFile(next)
+    })
+  }
+
+  /**
+   * Apply one workspace patch and optional clears as a single serialized operation: validate
+   * once, persist once, and advance the revision once. A field cannot be both patched and
+   * cleared. A clear-only request that changes nothing keeps the previous snapshot without
+   * writing.
+   */
+  async applyWorkspaceChanges(
+    workspaceId: string,
+    changes: WorkspaceSettingsChanges,
+    options?: SettingsMutationOptions,
+  ): Promise<SettingsFile> {
+    await this.ready
+    if (!isValidWorkspaceId(workspaceId)) {
+      throw new HandoffFailure('SETTINGS_INVALID', 'A known workspace identity is required to save workspace settings.')
+    }
+    if (!isObject(changes)) {
+      throw new HandoffFailure('SETTINGS_INVALID', 'The workspace settings change is not valid.')
+    }
+    for (const key of Object.keys(changes)) {
+      if (key !== 'patch' && key !== 'clear') {
+        throw new HandoffFailure('SETTINGS_INVALID', 'The workspace settings change contains unsupported fields.')
+      }
+    }
+    const hasPatch = hasOwn(changes, 'patch') && changes.patch !== undefined
+    const parsed = hasPatch ? parseSettingsPatch(changes.patch) : {}
+    if (parsed === null) {
+      throw new HandoffFailure('SETTINGS_INVALID', 'The settings update contains unsupported or invalid fields.')
+    }
+    const hasClear = hasOwn(changes, 'clear') && changes.clear !== undefined
+    const clearKeys = hasClear ? parseClearFields(changes.clear) : []
+    for (const key of clearKeys) {
+      if (hasOwn(parsed, key)) {
+        throw new HandoffFailure('SETTINGS_INVALID', 'A workspace setting field cannot be both updated and cleared.')
+      }
+    }
+    const expectedRevision = parseMutationOptions(options)
+    const patchKeys = Object.keys(parsed)
+    return this.enqueue(async () => {
+      this.assertAvailable()
+      const previous = cloneSettingsFile(this.file)
+      assertExpectedRevision(expectedRevision, previous.revision)
+      const base = previous.workspaces[workspaceId] ?? {}
+      const layer: Record<string, unknown> = { ...base, ...parsed }
+      for (const key of clearKeys) delete layer[key]
+      const merged = parseSettingsPatch(layer)
+      if (merged === null) {
+        throw new HandoffFailure('SETTINGS_INVALID', 'The workspace settings update is not valid.')
+      }
+      const changedByClear = hasClear && clearKeys.some((key) => hasOwn(base, key))
+      if (patchKeys.length === 0 && !changedByClear && hasClear) return cloneSettingsFile(previous)
+      const workspaces: Record<string, PartialWorktreeSettings> = { ...previous.workspaces }
+      if (Object.keys(merged).length === 0) delete workspaces[workspaceId]
+      else workspaces[workspaceId] = orderedPatch(merged)
+      const next: SettingsFile = {
+        version: SETTINGS_VERSION,
+        revision: previous.revision + 1,
         global: previous.global,
         workspaces,
       }

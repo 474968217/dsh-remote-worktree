@@ -7,17 +7,22 @@
 import type {
   AgentLike,
   ExecutionRef,
+  HandoffAttemptRecord,
   HandoffError,
   HandoffPhase,
+  HandoffProgress,
   HandoffState,
   PromptPart,
   ProviderKind,
   SettingsScope,
   UserMessageLike,
+  WorktreeStage,
+  WorktreeStageRecord,
+  WorktreeStageState,
   WorktreeSettings,
 } from './types.js'
 import { SettingsStore } from './config.js'
-import { readSessionWorkingDirectory } from './cleanup.js'
+import { readSessionWorkingDirectory, type CleanupCoordinator } from './cleanup.js'
 import { createExecutionRunner, resolveExecution } from './execution.js'
 import { createSshRunner, probeSshHost } from './ssh.js'
 import {
@@ -34,6 +39,9 @@ import {
 } from './remote.js'
 
 type HoldAction = 'retry' | 'cancel' | 'abort'
+
+const WORKTREE_STAGES: readonly WorktreeStage[] = ['prepare', 'checkout', 'submodules', 'bind']
+const ATTEMPT_HISTORY_LIMIT = 10
 
 /**
  * The phases in which the gate still owns the next-turn messages of a Session: an armed handoff, a
@@ -74,6 +82,7 @@ interface MutableRecord {
   archiveError: HandoffError | null
   sourceWorkspaceId: string | null
   targetPrompted: number
+  registeredTarget: string | null
   sourceRepository: string | null
   remotePath: string | null
   localMirror: string | null
@@ -83,6 +92,10 @@ interface MutableRecord {
   executionSettings: WorktreeSettings | null
   baseBranch: string | null
   baseCommit: string | null
+  progress: HandoffProgress | null
+  attemptHistory: HandoffAttemptRecord[]
+  attemptSeq: number
+  attemptOpen: boolean
 }
 
 export interface CoordinatorOptions {
@@ -91,6 +104,7 @@ export interface CoordinatorOptions {
   readonly createRunner?: (target: RemoteTarget) => RemoteRunner
   readonly now?: () => number
   readonly settings?: SettingsStore
+  readonly cleanup?: CleanupCoordinator
 }
 
 function describe(error: unknown): string {
@@ -100,6 +114,18 @@ function describe(error: unknown): string {
 function toHandoffError(error: unknown): HandoffError {
   if (error instanceof HandoffFailure) return { code: error.code, message: error.message }
   return { code: 'HANDOFF_FAILED', message: describe(error) }
+}
+
+function cloneHandoffError(error: HandoffError | null): HandoffError | null {
+  return error ? { code: error.code, message: error.message } : null
+}
+
+function cloneProgress(progress: HandoffProgress): HandoffProgress {
+  return {
+    ...progress,
+    stages: progress.stages.map((entry) => ({ ...entry })),
+    error: cloneHandoffError(progress.error),
+  }
 }
 
 /** The transferable text of one message, or null when any part would be lost in the transfer. */
@@ -128,6 +154,8 @@ export function idleState(sessionId: string, error: HandoffError | null, now: nu
     archiveError: null,
     attempts: 0,
     capturedMessages: 0,
+    progress: null,
+    attemptHistory: [],
     updatedAt: now,
   }
 }
@@ -159,6 +187,7 @@ export class HandoffCoordinator {
   private readonly createRunner: ((target: RemoteTarget) => RemoteRunner) | undefined
   private readonly now: () => number
   private readonly settings: SettingsStore
+  private readonly cleanup: CleanupCoordinator | undefined
   private readonly records = new Map<string, MutableRecord>()
   private lastRefusal: string | null = null
 
@@ -168,6 +197,7 @@ export class HandoffCoordinator {
     this.createRunner = options.createRunner
     this.now = options.now ?? (() => Date.now())
     this.settings = options.settings ?? new SettingsStore({ ctx: options.ctx })
+    this.cleanup = options.cleanup
   }
 
   /**
@@ -194,6 +224,194 @@ export class HandoffCoordinator {
     this.startHold(agent, record)
   }
 
+  private emptyStages(): WorktreeStageRecord[] {
+    return WORKTREE_STAGES.map((stage) => ({ stage, state: 'pending', startedAt: null, endedAt: null }))
+  }
+
+  private beginAttempt(record: MutableRecord): void {
+    const now = this.now()
+    record.attemptSeq += 1
+    record.attemptOpen = true
+    record.progress = {
+      attempt: record.attemptSeq,
+      stages: this.emptyStages(),
+      current: null,
+      failedStage: null,
+      submodules: record.executionSettings?.submodules === true,
+      branch: record.branch,
+      worktreePath: record.worktreePath,
+      baseBranch: record.baseBranch,
+      baseCommit: record.baseCommit,
+      error: null,
+      startedAt: now,
+      updatedAt: now,
+    }
+    record.updatedAt = now
+  }
+
+  private refreshProgress(record: MutableRecord): void {
+    const progress = record.progress
+    if (!progress) return
+    const now = this.now()
+    record.progress = {
+      ...progress,
+      submodules: record.executionSettings ? record.executionSettings.submodules : progress.submodules,
+      branch: record.branch,
+      worktreePath: record.worktreePath,
+      baseBranch: record.baseBranch,
+      baseCommit: record.baseCommit,
+      updatedAt: now,
+    }
+    record.updatedAt = now
+  }
+
+  private setStage(
+    record: MutableRecord,
+    stage: WorktreeStage,
+    state: WorktreeStageState,
+    reason?: string,
+  ): void {
+    const progress = record.progress
+    if (!progress) return
+    const now = this.now()
+    const stages = progress.stages.map((entry): WorktreeStageRecord => {
+      if (entry.stage !== stage) return entry
+      if (state === 'pending') return { stage, state, startedAt: null, endedAt: null }
+      if (state === 'running') {
+        return { stage, state, startedAt: now, endedAt: null, ...(reason ? { reason } : {}) }
+      }
+      if (state === 'skipped') {
+        return { stage, state, startedAt: null, endedAt: null, ...(reason ? { reason } : {}) }
+      }
+      return {
+        stage,
+        state,
+        startedAt: entry.startedAt,
+        endedAt: now,
+        ...(reason ? { reason } : entry.reason ? { reason: entry.reason } : {}),
+      }
+    })
+    record.progress = {
+      ...progress,
+      stages,
+      current: stages.find((entry) => entry.state === 'running')?.stage ?? null,
+      updatedAt: now,
+    }
+    record.updatedAt = now
+  }
+
+  private markStageFailed(record: MutableRecord, stage: WorktreeStage, error: HandoffError): void {
+    const progress = record.progress
+    if (!progress) return
+    const now = this.now()
+    let stages = progress.stages.slice()
+    const replace = (target: WorktreeStage, next: WorktreeStageRecord): void => {
+      stages = stages.map((entry) => (entry.stage === target ? next : entry))
+    }
+    if (stage === 'prepare') {
+      const checkout = stages.find((entry) => entry.stage === 'checkout')
+      if (checkout?.state === 'running') {
+        replace('checkout', { stage: 'checkout', state: 'pending', startedAt: null, endedAt: null })
+      }
+    }
+    if (stage === 'submodules') {
+      const checkout = stages.find((entry) => entry.stage === 'checkout')
+      if (checkout?.state === 'running') {
+        replace('checkout', { ...checkout, state: 'done', endedAt: now })
+      }
+    }
+    const targetEntry = stages.find((entry) => entry.stage === stage)
+    if (targetEntry) {
+      replace(stage, {
+        stage,
+        state: 'failed',
+        startedAt: targetEntry.startedAt,
+        endedAt: now,
+        ...(targetEntry.reason ? { reason: targetEntry.reason } : {}),
+      })
+    }
+    record.progress = {
+      ...progress,
+      stages,
+      current: stages.find((entry) => entry.state === 'running')?.stage ?? null,
+      failedStage: stage,
+      error,
+      updatedAt: now,
+    }
+    record.updatedAt = now
+  }
+
+  private failureStageFor(record: MutableRecord, error: HandoffError): WorktreeStage | null {
+    const progress = record.progress
+    if (!progress) return null
+    if (progress.failedStage) return progress.failedStage
+    // A stage can already be failed from a real remote result (for example the submodule script
+    // result) without ever being reported as running, so keep that explicit failure.
+    const failed = progress.stages.find((entry) => entry.state === 'failed')?.stage
+    if (failed) return failed
+    const current = progress.current
+    if (current === null) return null
+    if (current !== 'checkout') return current
+    if (error.code === 'WORKTREE_SUBMODULE_FAILED') return 'submodules'
+    if (
+      error.code === 'WORKTREE_LOCK_UNAVAILABLE' ||
+      error.code === 'WORKTREE_LOCKED' ||
+      error.code === 'WORKTREE_RECORDS_CHANGED' ||
+      error.code === 'WORKTREE_SCAN_UNAVAILABLE' ||
+      error.code === 'WORKTREE_RECORD_UNREADABLE' ||
+      error.code === 'WORKTREE_RECORD_CONFLICT' ||
+      error.code === 'WORKTREE_PATH_OCCUPIED' ||
+      error.code === 'WORKTREE_BRANCH_UNVERIFIED' ||
+      error.code === 'WORKTREE_OWNERSHIP_UNVERIFIED' ||
+      error.code === 'WORKTREE_BASE_CHANGED' ||
+      error.code === 'WORKTREE_BASE_UNKNOWN'
+    ) {
+      return 'prepare'
+    }
+    return 'checkout'
+  }
+
+  private settleAttempt(
+    record: MutableRecord,
+    outcome: HandoffAttemptRecord['outcome'],
+    error: HandoffError | null = null,
+  ): void {
+    if (!record.attemptOpen || !record.progress) return
+    record.attemptOpen = false
+    const now = this.now()
+    const effectiveError = outcome === 'delivered' ? null : error ?? record.error
+    if (outcome !== 'delivered' && effectiveError) {
+      const stage = this.failureStageFor(record, effectiveError)
+      if (stage) this.markStageFailed(record, stage, effectiveError)
+    }
+    const progress = record.progress
+    const settings = record.executionSettings
+    const finalError = effectiveError ? { code: effectiveError.code, message: effectiveError.message } : null
+    record.progress = {
+      ...progress,
+      submodules: settings ? settings.submodules : progress.submodules,
+      branch: record.branch,
+      worktreePath: record.worktreePath,
+      baseBranch: record.baseBranch,
+      baseCommit: record.baseCommit,
+      error: finalError,
+      current: null,
+      updatedAt: now,
+    }
+    record.attemptHistory = [
+      ...record.attemptHistory,
+      {
+        attempt: record.progress.attempt,
+        startedAt: record.progress.startedAt,
+        endedAt: now,
+        outcome,
+        failedStage: record.progress.failedStage,
+        error: finalError ? { code: finalError.code, message: finalError.message } : null,
+      },
+    ].slice(-ATTEMPT_HISTORY_LIMIT)
+    record.updatedAt = now
+  }
+
   /**
    * Claim the source maintenance phase and run one delivery cycle under it. Both a fresh capture
    * and a retry must come through here: without the claim the source can run a message while the
@@ -203,6 +421,7 @@ export class HandoffCoordinator {
     record.phase = 'holding'
     record.error = null
     record.tasking = true
+    this.beginAttempt(record)
     let task: Promise<unknown>
     try {
       if (!agent || typeof agent.runMaintenance !== 'function') {
@@ -212,11 +431,15 @@ export class HandoffCoordinator {
     } catch (error) {
       record.tasking = false
       this.withdraw(record, 'blocked', { code: 'HOLD_UNAVAILABLE', message: describe(error) })
+      this.settleAttempt(record, 'blocked')
       return false
     }
     void task.then(
       () => this.archiveSource(record),
-      (error) => this.withdraw(record, 'aborted', { code: 'HOLD_FAILED', message: describe(error) }),
+      (error) => {
+        this.withdraw(record, 'aborted', { code: 'HOLD_FAILED', message: describe(error) })
+        this.settleAttempt(record, 'aborted')
+      },
     )
     return true
   }
@@ -228,18 +451,22 @@ export class HandoffCoordinator {
         try {
           await this.deliver(record, scope.signal)
           this.setPhase(record, 'delivered', null)
+          this.settleAttempt(record, 'delivered')
           return
         } catch (error) {
           if (scope.signal.aborted) {
             this.withdraw(record, 'aborted', { code: 'ABORTED', message: describe(error) })
+            this.settleAttempt(record, 'aborted')
             return
           }
           this.setPhase(record, 'failed', toHandoffError(error))
+          this.settleAttempt(record, 'failed', record.error)
         }
         const action = await this.waitForAction(record, scope.signal)
         if (action === 'retry') {
           record.attempts += 1
           this.setPhase(record, 'holding', null)
+          this.beginAttempt(record)
           continue
         }
         this.withdraw(record, action === 'cancel' ? 'cancelled' : 'aborted', {
@@ -249,6 +476,7 @@ export class HandoffCoordinator {
               ? 'The held message was withdrawn by the user.'
               : 'The hold ended before the message reached a target Session.',
         })
+        this.settleAttempt(record, action === 'cancel' ? 'cancelled' : 'aborted')
         return
       }
     } finally {
@@ -276,6 +504,7 @@ export class HandoffCoordinator {
   }
 
   private async deliver(record: MutableRecord, signal: AbortSignal): Promise<void> {
+    this.setStage(record, 'prepare', 'running')
     if (record.captured.length === 0) {
       throw new HandoffFailure('NOTHING_CAPTURED', 'No message is held for this Session.')
     }
@@ -334,6 +563,7 @@ export class HandoffCoordinator {
       record.executionSettings = selected.settings
       record.baseBranch = selected.settings.baseBranch.length > 0 ? selected.settings.baseBranch : null
     }
+    this.refreshProgress(record)
     const executionRef = record.execution
     const executionSettings = record.executionSettings
     if (!executionRef || !executionSettings) {
@@ -349,15 +579,30 @@ export class HandoffCoordinator {
           submodules: executionSettings.submodules,
           execution: executionRef,
           reportBaseline: true,
+          onStage: (stage, state, reason) => {
+            try {
+              this.setStage(record, stage, state, reason)
+            } catch {
+              // Reporting progress must never change the worktree creation outcome.
+            }
+          },
         })
         record.worktreePath = worktree.worktreePath
         record.branch = worktree.branch
         record.sourceRepository = worktree.repository
         record.baseBranch = worktree.baseBranch
         record.baseCommit = worktree.baseCommit
+        this.refreshProgress(record)
+        this.setStage(record, 'bind', 'running')
       } finally {
         await runner.close()
       }
+    } else {
+      this.setStage(record, 'prepare', 'done')
+      this.setStage(record, 'checkout', 'skipped', 'already-created')
+      this.setStage(record, 'submodules', 'skipped', executionSettings.submodules ? 'already-created' : 'disabled')
+      this.refreshProgress(record)
+      this.setStage(record, 'bind', 'running')
     }
     const controller = ctx?.get?.('sessionController')
     if (typeof controller?.create !== 'function' || typeof controller?.prompt !== 'function') {
@@ -433,6 +678,7 @@ export class HandoffCoordinator {
     // recorded remote worktree on the source machine. A missing or changed binding blocks delivery
     // without prompting or archiving the target.
     await this.verifyTargetBinding(record, machineId)
+    await this.registerTargetWorktree(record, machineId)
     await this.inheritPermission(record)
     // The list grows while a prompt is in flight, so every captured message is transferred.
     // A retry resumes after the messages the target already accepted, never prompting them again;
@@ -460,6 +706,7 @@ export class HandoffCoordinator {
       record.targetPrompted += 1
     }
     this.withdrawFromSource(record)
+    this.setStage(record, 'bind', 'done')
   }
 
   private async verifyTargetBinding(record: MutableRecord, machineId: string): Promise<void> {
@@ -585,6 +832,46 @@ export class HandoffCoordinator {
   }
 
   /**
+   * Register the handed-off worktree with the cleanup coordinator before the first prompt, so
+   * cleaning up or archiving the target is accounted for as soon as it carries handed-off work.
+   * Registration is idempotent per target Session; a failure blocks delivery without prompting
+   * and the handoff can be retried.
+   */
+  private async registerTargetWorktree(record: MutableRecord, machineId: string): Promise<void> {
+    if (this.cleanup === undefined) return
+    const targetSessionId = record.targetSessionId
+    const worktreePath = record.worktreePath
+    if (targetSessionId === null || worktreePath === null) {
+      throw new HandoffFailure(
+        'WORKTREE_REGISTER_FAILED',
+        'The target worktree is not recorded, so it cannot be registered for cleanup.',
+      )
+    }
+    if (record.registeredTarget === targetSessionId) return
+    try {
+      await this.cleanup.registerWorktree({
+        sessionId: targetSessionId,
+        sourceSessionId: record.sessionId,
+        repository: record.sourceRepository ?? '',
+        worktreePath,
+        branch: record.branch ?? '',
+        machineId,
+        ...(record.provider !== null ? { provider: record.provider } : {}),
+        ...(record.execution !== null ? { execution: record.execution } : {}),
+        ...(record.sourceWorkspaceId !== null ? { sourceWorkspaceId: record.sourceWorkspaceId } : {}),
+        ...(record.localMirror !== null ? { localMirror: record.localMirror } : {}),
+      })
+    } catch (error) {
+      const message = error instanceof HandoffFailure ? error.message : describe(error)
+      throw new HandoffFailure(
+        'WORKTREE_REGISTER_FAILED',
+        message || 'The target worktree could not be registered for cleanup.',
+      )
+    }
+    record.registeredTarget = targetSessionId
+  }
+
+  /**
    * Canonicalize a directory through the public `fs` service. A missing target or unusable
    * path throws so callers fail closed instead of comparing raw spellings.
    */
@@ -655,6 +942,7 @@ export class HandoffCoordinator {
       }
     }
     if (cleanup === null) record.targetSessionId = null
+    if (cleanup === null) record.registeredTarget = null
     throw new HandoffFailure(
       failure.code,
       cleanup === null
@@ -865,6 +1153,11 @@ export class HandoffCoordinator {
       attempts: record.attempts,
       capturedMessages: record.captured.length,
       updatedAt: record.updatedAt,
+      progress: record.progress ? cloneProgress(record.progress) : null,
+      attemptHistory: record.attemptHistory.map((attempt) => ({
+        ...attempt,
+        error: cloneHandoffError(attempt.error),
+      })),
       ...(record.provider ? { provider: record.provider } : {}),
       ...(record.execution ? { execution: record.execution } : {}),
       ...(record.configScope ? { configScope: record.configScope } : {}),
@@ -1063,6 +1356,7 @@ export class HandoffCoordinator {
       archiveError: null,
       sourceWorkspaceId: null,
       targetPrompted: 0,
+      registeredTarget: null,
       sourceRepository: null,
       remotePath: null,
       localMirror: null,
@@ -1072,6 +1366,10 @@ export class HandoffCoordinator {
       executionSettings: null,
       baseBranch: null,
       baseCommit: null,
+      progress: null,
+      attemptHistory: [],
+      attemptSeq: 0,
+      attemptOpen: false,
       attempts: 0,
       captured: [],
       pendingInbox: [],
